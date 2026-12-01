@@ -1,7 +1,8 @@
-import { Suspense, useState } from "react";
+import { useState } from "react";
 import { authClient } from "./authClient";
 import { LoginScreen } from "./screens/LoginScreen";
 import { SignupScreen } from "./screens/SignupScreen";
+import { Landing } from "./screens/Landing";
 
 const blank = <div className="grid min-h-dvh place-items-center bg-background" />;
 
@@ -25,20 +26,11 @@ export default function App() {
           <SignupScreen onLogin={() => setMode("login")} />
         )
       ) : (
-        <Suspense fallback={blank}>
-          <div className="text-center mt-20">
-            <h1 className="text-2xl font-bold">Signed in</h1>
-            <p className="mt-4 text-muted-foreground">
-              {session.user?.email}
-            </p>
-            <button
-              onClick={signOut}
-              className="mt-6 rounded-md bg-primary px-6 py-3 text-sm font-medium text-primary-foreground hover:bg-primary/80"
-            >
-              Sign out
-            </button>
-          </div>
-        </Suspense>
+        <Landing
+          name={session.user.name}
+          email={session.user.email}
+          onSignOut={signOut}
+        />
       )}
     </div>
   );
