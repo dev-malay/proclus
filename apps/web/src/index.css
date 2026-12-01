@@ -1,15 +1,133 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
 
 @custom-variant dark (&:is(.dark *));
 
-@theme inline {
-  --font-sans: ui-sans-serif, system-ui, sans-serif;
-  --font-mono: ui-monospace, Menlo, monospace;
-  --color-background: #ffffff;
-  --color-foreground: #0f172a;
+:root {
+  color-scheme: dark;
+
+  --background: #14120b;
+  --foreground: #edecec;
+
+  --card: #1b1913;
+  --card-foreground: #edecec;
+  --popover: #1b1913;
+  --popover-foreground: #edecec;
+
+  --primary: #edecec;
+  --primary-foreground: #14120b;
+
+  --secondary: #1b1913;
+  --secondary-foreground: #edecec;
+
+  --muted: #1b1913;
+  --muted-foreground: color-mix(in oklab, #edecec 60%, transparent);
+
+  --accent: #201e18;
+  --accent-foreground: #edecec;
+
+  --brand: #f54e00;
+  --brand-foreground: #14120b;
+  --brand-soft: color-mix(in srgb, #f54e00 10%, transparent);
+
+  --destructive: #cf2d56;
+  --destructive-foreground: #edecec;
+
+  --success: #1f8a65;
+  --success-foreground: #edecec;
+
+  --field: #14120e;
+  --border: color-mix(in oklab, #edecec 10%, transparent);
+  --input: color-mix(in oklab, #edecec 20%, transparent);
+  --ring: #edecec;
+
+  --radius: 0.28125rem;
+
+  --sidebar: #14120b;
+  --sidebar-foreground: #edecec;
+  --sidebar-primary: #edecec;
+  --sidebar-primary-foreground: #14120b;
+  --sidebar-accent: #1b1913;
+  --sidebar-accent-foreground: #edecec;
+  --sidebar-border: color-mix(in oklab, #edecec 10%, transparent);
+  --sidebar-ring: #edecec;
 }
 
-body {
-  @apply bg-background text-foreground;
+@theme inline {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, Menlo, monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-brand-soft: var(--brand-soft);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-field: var(--field);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --radius-xs: 0.125rem;
+  --radius-sm: 0.21875rem;
+  --radius-md: 0.28125rem;
+  --radius-lg: 0.5rem;
+  --radius-xl: 0.625rem;
+  --radius-2xl: 1rem;
+  --radius-3xl: 1.5rem;
+
+  --spacing: 0.25rem;
+  --spacing-page: 1.5rem;
+  --spacing-section: 6rem;
+  --container-page: 81.25rem;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html {
+    background-color: var(--background);
+    scrollbar-color: rgb(237 236 236 / 0.2) transparent;
+  }
+
+  body {
+    @apply min-h-dvh bg-background font-sans text-foreground antialiased;
+  }
+
+  ::selection {
+    background-color: var(--brand);
+    color: var(--brand-foreground);
+  }
+
+  :where(a, button, input, textarea, select, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
 }
