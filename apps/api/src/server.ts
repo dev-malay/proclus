@@ -1,6 +1,9 @@
 import { Elysia } from "elysia";
 import { cors } from "@elysiajs/cors";
+import { desc, eq } from "drizzle-orm";
+import { db, project } from "@repo/db";
 import { auth, githubEnabled, WEB_ORIGIN } from "./auth";
+import { getSession } from "./session";
 
 
 const PORT = 4000;
@@ -15,6 +18,26 @@ export const app = new Elysia()
     github: githubEnabled,
   }))
   .get("/health", () => ({ status: "ok" }))
+  // List the signed-in user's projects, newest first.
+  .get("/projects", async ({ request, set }) => {
+    const session = await getSession(request.headers);
+
+    if (!session) {
+      set.status = 401;
+      return { error: "unauthorized" };
+    }
+
+    return db
+      .select({
+        id: project.id,
+        name: project.name,
+        createdAt: project.createdAt,
+        updatedAt: project.updatedAt,
+      })
+      .from(project)
+      .where(eq(project.userId, session.user.id))
+      .orderBy(desc(project.createdAt));
+  })
   .listen(PORT);
   
 
