@@ -9,6 +9,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@elysiajs/cors": "^1.4.3",
     "@repo/db": "workspace:*",
     "@repo/ui": "*",
     "better-auth": "^1.3.0",
