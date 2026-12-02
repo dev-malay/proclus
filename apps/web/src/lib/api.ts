@@ -6,6 +6,8 @@
 
 export const API = import.meta.env.VITE_API_URL ?? 'http://localhost:4000'
 
+export type Project = { id: string; name: string; createdAt: string; updatedAt: string }
+
 // Every call carries the session cookie (the API is a separate origin)
 export const authed: RequestInit = { credentials: 'include' }
 
@@ -24,4 +26,15 @@ export async function getJSON<T>(path: string, fallback: T): Promise<T> {
     return res.ok ? ((await res.json()) as T) : fallback
   } catch {return fallback
   }
+}
+
+// List the signed-in user's projects, newest first. A failed call reads as an empty list.
+export function listProjects(): Promise<Project[]> {
+  return getJSON<Project[]>('/projects', [])
+}
+
+// Create a project
+export async function createProject(name: string): Promise<Project | null> {
+  const res = await postJSON('/projects', { name })
+  return res.ok ? ((await res.json()) as Project) : null
 }

@@ -1,4 +1,4 @@
-import { Elysia } from "elysia";
+import { Elysia, t } from "elysia";
 import { cors } from "@elysiajs/cors";
 import { desc, eq } from "drizzle-orm";
 import { db, project } from "@repo/db";
@@ -38,6 +38,35 @@ export const app = new Elysia()
       .where(eq(project.userId, session.user.id))
       .orderBy(desc(project.createdAt));
   })
+  // Create a project for the signed-in user.
+  .post(
+    "/projects",
+    async ({ request, body, set }) => {
+      const session = await getSession(request.headers);
+
+      if (!session) {
+        set.status = 401;
+        return { error: "unauthorized" };
+      }
+
+      const [row] = await db
+        .insert(project)
+        .values({ userId: session.user.id, name: body.name.trim() })
+        .returning({
+          id: project.id,
+          name: project.name,
+          createdAt: project.createdAt,
+          updatedAt: project.updatedAt,
+        });
+
+      set.status = 201;
+      return row;
+    },
+    {
+      body: t.Object({
+        name: t.String({ minLength: 1, maxLength: 100, pattern: "\\S" })})
+    }
+  )
   .listen(PORT);
   
 
