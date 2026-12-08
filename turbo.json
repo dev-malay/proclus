@@ -16,7 +16,15 @@
         "WEB_ORIGIN",
         "GITHUB_CLIENT_ID",
         "GITHUB_CLIENT_SECRET",
-        "ADMIN_EMAILS"
+        "ADMIN_EMAILS",
+        "AGENT_PROVIDER",
+        "AGENT_MODEL",
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENCODE_API_KEY",
+        "GROQ_API_KEY"
       ]
     },
     "test": {
