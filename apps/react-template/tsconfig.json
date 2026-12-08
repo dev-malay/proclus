@@ -4,7 +4,8 @@
   "compilerOptions": {
     "strictNullChecks": true,
     "jsx": "react-jsx",
-    "types": ["vite/client", "bun"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["vite/client"],
     "allowImportingTsExtensions": true,
     "paths": { "@/*": ["./src/*"] }
   }

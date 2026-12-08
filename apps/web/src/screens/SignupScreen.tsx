@@ -6,7 +6,6 @@ export function SignupScreen({ onLogin }: { onLogin: () => void }) {
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [reveal, setReveal] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -69,7 +68,7 @@ export function SignupScreen({ onLogin }: { onLogin: () => void }) {
             </label>
             <input
               id="password"
-              type={reveal ? 'text' : 'password'}
+              type="password"
               required
               minLength={8}
               value={password}

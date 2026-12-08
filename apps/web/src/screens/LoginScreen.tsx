@@ -7,7 +7,6 @@ export function LoginScreen({ onSignup }: { onSignup: () => void }) {
   const [github, setGithub] = useState(false)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [reveal, setReveal] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -87,7 +86,7 @@ export function LoginScreen({ onSignup }: { onSignup: () => void }) {
             </label>
             <input
               id="password"
-              type={reveal ? 'text' : 'password'}
+              type="password"
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
