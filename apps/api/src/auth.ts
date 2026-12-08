@@ -2,12 +2,16 @@ import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { db } from "@repo/db";
 
-export const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "http://localhost:5173";
+export const WEB_ORIGIN = process.env["WEB_ORIGIN"] ?? "http://localhost:5173";
+
+const githubClientId = process.env["GITHUB_CLIENT_ID"];
+const githubClientSecret = process.env["GITHUB_CLIENT_SECRET"];
 
 // GitHub sign-in is on only when its OAuth app is configured, so local dev without credentials still boots.
 const github =
-  process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET
-    ? { clientId: process.env.GITHUB_CLIENT_ID, clientSecret: process.env.GITHUB_CLIENT_SECRET }: null;
+  githubClientId && githubClientSecret
+    ? { clientId: githubClientId, clientSecret: githubClientSecret }
+    : null;
 
 export const githubEnabled = github !== null;
 

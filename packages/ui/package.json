@@ -6,9 +6,10 @@
     "lint": "eslint \"**/*.ts\""
   },
   "devDependencies": {
-    "@repo/eslint-config": "*",
+    "@eslint/js": "^10.0.1",
     "@repo/typescript-config": "*",
-    "eslint": "^8.57.0",
-    "typescript": "5.5.4"
+    "eslint": "^10.9.0",
+    "typescript": "5.5.4",
+    "typescript-eslint": "^8.67.0"
   }
 }
