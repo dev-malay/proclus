@@ -9,3 +9,4 @@ dist
 .bun
 .lock
 .bun.lockb
+.proclus/
