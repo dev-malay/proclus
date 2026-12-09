@@ -19,6 +19,8 @@
         "ADMIN_EMAILS",
         "AGENT_PROVIDER",
         "AGENT_MODEL",
+        "WORKSPACES_DIR",
+        "WORKSPACE_TEMPLATE_DIR",
         "DEEPSEEK_API_KEY",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",

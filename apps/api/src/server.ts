@@ -3,6 +3,7 @@ import { cors } from "@elysiajs/cors";
 import { desc, eq } from "drizzle-orm";
 import { db, project } from "@repo/db";
 import { auth, githubEnabled, WEB_ORIGIN } from "./auth";
+import { workspaces } from "./agent/workspace";
 import { getSession } from "./session";
 
 
@@ -58,6 +59,23 @@ export const app = new Elysia()
           createdAt: project.createdAt,
           updatedAt: project.updatedAt,
         });
+
+      if (!row) {
+        set.status = 500;
+        return { error: "project_not_created" };
+      }
+
+      // Scaffold the local workspace now so a project is ready before the
+      // builder opens. A failure removes the row instead of leaving a project
+      // that can never run.
+      try {
+        await workspaces.ensure(row.id);
+      } catch (error) {
+        await db.delete(project).where(eq(project.id, row.id));
+        console.error("workspace creation failed", error);
+        set.status = 500;
+        return { error: "workspace_failed" };
+      }
 
       set.status = 201;
       return row;
