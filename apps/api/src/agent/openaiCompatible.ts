@@ -1,0 +1,293 @@
+import OpenAI from "openai";
+import type {
+  ChatCompletionAssistantMessageParam,
+  ChatCompletionMessageParam,
+  CompletionUsage,
+} from "openai/resources";
+import type {
+  ChatMessage,
+  FinishReason,
+  ProviderClient,
+  ProviderEvent,
+  StreamOptions,
+  ToolCall,
+  ToolDefinition,
+  Usage,
+} from "./types";
+import { parseToolArguments, ProviderError } from "./types";
+
+// One adapter for every OpenAI-compatible Chat Completions endpoint. DeepSeek,
+// OpenAI, Gemini's compatibility API, the OpenCode gateway, and Groq differ by
+// base URL, model name, and a couple of optional fields, so the translation
+// lives here once. Claude speaks a different protocol and has its own adapter.
+
+// DeepSeek returns its reasoning trace and cache counters as extra fields on
+// the standard shapes.
+type ReplayableToolCall = {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+  // Gemini's compatibility API requires the thought signature from the
+  // original call to be sent back on later turns.
+  extra_content?: unknown;
+};
+type ReasoningAssistantMessage = Omit<
+  ChatCompletionAssistantMessageParam,
+  "tool_calls"
+> & {
+  reasoning_content?: string;
+  tool_calls?: ReplayableToolCall[];
+};
+type CompatMessage = ChatCompletionMessageParam | ReasoningAssistantMessage;
+type CompatUsage = CompletionUsage & {
+  prompt_cache_hit_tokens?: number;
+  prompt_cache_miss_tokens?: number;
+};
+
+export type OpenAICompatibleConfig = {
+  baseURL: string;
+  apiKey: string;
+  model: string;
+  // DeepSeek rejects a follow-up tool turn unless the assistant's prior
+  // reasoning is echoed back. Other providers reject the unknown field.
+  echoReasoning?: boolean;
+  // Test seam: replace the transport to assert the request without a live call.
+  fetch?: typeof fetch;
+};
+
+type PartialToolCall = {
+  id: string;
+  name: string;
+  arguments: string;
+  extraContent?: unknown;
+};
+
+export class OpenAICompatibleProvider implements ProviderClient {
+  private client: OpenAI;
+
+  constructor(private config: OpenAICompatibleConfig) {
+    this.client = new OpenAI({
+      baseURL: config.baseURL,
+      apiKey: config.apiKey,
+      fetch: config.fetch,
+    });
+  }
+
+  async *stream(
+    messages: ChatMessage[],
+    tools: ToolDefinition[],
+    options?: StreamOptions,
+  ): AsyncGenerator<ProviderEvent> {
+    const response = await this.client.chat.completions.create(
+      {
+        model: this.config.model,
+        messages: translateMessages(
+          messages,
+          this.config.echoReasoning ?? false,
+        ) as ChatCompletionMessageParam[],
+        ...(tools.length > 0 ? { tools: translateTools(tools) } : {}),
+        stream: true,
+        // Ask for a usage-only final chunk. Providers that ignore this still
+        // produce a valid stream, just without token counts.
+        stream_options: { include_usage: true },
+      },
+      { signal: options?.signal },
+    );
+
+    let finishReason: FinishReason | undefined;
+    let usage: Usage | undefined;
+    let reasoning = "";
+    const partialCalls = new Map<number, PartialToolCall>();
+
+    for await (const chunk of response) {
+      if (chunk.usage) usage = translateUsage(chunk.usage as CompatUsage);
+
+      const choice = chunk.choices[0];
+      if (!choice) continue;
+
+      const delta = choice.delta;
+
+      if (delta.content) {
+        yield { type: "text", delta: delta.content };
+      }
+
+      // Not part of the OpenAI schema, so it is read through a narrow cast.
+      const reasoningDelta = (
+        delta as { reasoning_content?: string | null }
+      ).reasoning_content;
+      if (reasoningDelta) {
+        reasoning += reasoningDelta;
+        yield { type: "reasoning", delta: reasoningDelta };
+      }
+
+      // Tool call arguments arrive as fragments across chunks and are grouped
+      // by their index. Names and ids can be fragmented too.
+      for (const fragment of delta.tool_calls ?? []) {
+        const partial = partialCalls.get(fragment.index) ?? {
+          id: "",
+          name: "",
+          arguments: "",
+        };
+
+        if (fragment.id) partial.id = fragment.id;
+        if (fragment.function?.name) partial.name += fragment.function.name;
+        if (fragment.function?.arguments) {
+          partial.arguments += fragment.function.arguments;
+        }
+
+        // Not part of the OpenAI schema, so it is read through a narrow cast.
+        const extraContent = (
+          fragment as { extra_content?: unknown }
+        ).extra_content;
+        if (extraContent !== undefined) {
+          partial.extraContent = extraContent;
+        }
+
+        partialCalls.set(fragment.index, partial);
+      }
+
+      if (choice.finish_reason) {
+        finishReason = translateFinishReason(choice.finish_reason);
+      }
+    }
+
+    const calls = [...partialCalls.entries()].sort(([a], [b]) => a - b);
+
+    if (!finishReason) {
+      throw new ProviderError("the model stream ended without a finish reason");
+    }
+
+    // A truncated or filtered turn can leave an incomplete call behind. Do not
+    // parse it as if it were a complete tool request.
+    if (finishReason === "tool_calls" || finishReason === "stop") {
+      for (const [index, partial] of calls) {
+        yield { type: "tool_call", call: completeToolCall(partial, index) };
+      }
+    }
+
+    if (finishReason === "tool_calls" && calls.length === 0) {
+      throw new ProviderError(
+        "the model reported tool calls but did not send any",
+      );
+    }
+
+    yield { type: "done", finishReason, usage, reasoning };
+  }
+}
+
+function translateUsage(raw: CompatUsage | null | undefined): Usage | undefined {
+  if (!raw) return undefined;
+
+  return {
+    promptTokens: raw.prompt_tokens,
+    completionTokens: raw.completion_tokens,
+    totalTokens: raw.total_tokens,
+    cacheHitTokens:
+      raw.prompt_cache_hit_tokens ??
+      raw.prompt_tokens_details?.cached_tokens ??
+      undefined,
+    cacheMissTokens: raw.prompt_cache_miss_tokens,
+  };
+}
+
+export function translateMessages(
+  messages: ChatMessage[],
+  echoReasoning: boolean,
+): CompatMessage[] {
+  return messages.flatMap((message): CompatMessage | CompatMessage[] => {
+    switch (message.role) {
+      case "system":
+      case "user":
+        return { role: message.role, content: message.content };
+
+      case "assistant": {
+        if (typeof message.content === "string") {
+          return { role: "assistant", content: message.content };
+        }
+
+        const turn: ReasoningAssistantMessage = {
+          role: "assistant",
+          content: message.content.text,
+        };
+
+        if (message.content.toolCalls.length > 0) {
+          turn.tool_calls = message.content.toolCalls.map((call) => ({
+            id: call.id,
+            type: "function" as const,
+            function: {
+              name: call.name,
+              arguments: JSON.stringify(call.arguments),
+            },
+            ...(call.providerData !== undefined
+              ? { extra_content: call.providerData }
+              : {}),
+          }));
+        }
+
+        if (echoReasoning && message.content.reasoning) {
+          turn.reasoning_content = message.content.reasoning;
+        }
+
+        return turn;
+      }
+
+      case "tool":
+        // One message per result. Every id from an assistant tool call must be
+        // answered before the next request.
+        return message.content.map((result) => ({
+          role: "tool" as const,
+          tool_call_id: result.id,
+          content: result.content,
+        }));
+    }
+  });
+}
+
+export function translateTools(tools: ToolDefinition[]) {
+  return tools.map((tool) => ({
+    type: "function" as const,
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    },
+  }));
+}
+
+function translateFinishReason(reason: string): FinishReason {
+  switch (reason) {
+    case "stop":
+      return "stop";
+    case "tool_calls":
+      return "tool_calls";
+    case "length":
+      return "length";
+    case "content_filter":
+      return "refusal";
+    default:
+      throw new ProviderError(`unexpected finish reason "${reason}"`);
+  }
+}
+
+function completeToolCall(
+  partial: PartialToolCall,
+  index: number,
+): ToolCall {
+  if (!partial.name) {
+    throw new ProviderError(`tool call ${index} is missing a name`);
+  }
+
+  return {
+    // Some endpoints omit ids. A stable local id keeps the call and its result
+    // correlated when the turn is replayed.
+    id: partial.id || `call_${index}`,
+    name: partial.name,
+    arguments: parseToolArguments(partial.name, partial.arguments),
+    ...(partial.extraContent !== undefined
+      ? { providerData: partial.extraContent }
+      : {}),
+  };
+}

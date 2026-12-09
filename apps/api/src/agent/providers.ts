@@ -1,5 +1,5 @@
 // The builder agent talks to one provider per run. Every provider except Claude
-// speaks the OpenAI-compatible Chat Completions APIso the catalog records the
+// speaks the OpenAI-compatible Chat Completions API, so the catalog records the
 // base URL and protocol the client layer needs.
 
 export type ProviderId =
@@ -21,6 +21,9 @@ type BaseProviderSpec = {
 type OpenAIProviderSpec = BaseProviderSpec & {
   protocol: "openai";
   baseURL: string;
+  // DeepSeek rejects a follow-up tool turn unless the assistant's prior
+  // reasoning is echoed back. Other compatible providers reject the field.
+  echoReasoning?: boolean;
 };
 
 type AnthropicProviderSpec = BaseProviderSpec & {
@@ -37,6 +40,7 @@ export const PROVIDERS = {
     baseURL: "https://api.deepseek.com",
     defaultModel: "deepseek-flash",
     envKey: "DEEPSEEK_API_KEY",
+    echoReasoning: true,
   },
   openai: {
     label: "OpenAI",
@@ -107,7 +111,8 @@ export function resolveAgentConfig(
 
   if (!provider) {
     throw new Error(
-      `AGENT_PROVIDER must be one of ${PROVIDER_IDS.join(", ")} (got "${requested}")`)
+      `AGENT_PROVIDER must be one of ${PROVIDER_IDS.join(", ")} (got "${requested}")`,
+    );
   }
 
   const spec = PROVIDERS[provider];
@@ -115,7 +120,10 @@ export function resolveAgentConfig(
   const apiKey = env[spec.envKey]?.trim();
 
   if (!apiKey) {
-    throw new Error(`${spec.envKey} is not set (required for the ${spec.label} provider)`);}
+    throw new Error(
+      `${spec.envKey} is not set (required for the ${spec.label} provider)`,
+    );
+  }
+
   return { provider, model, apiKey };
-  
 }
