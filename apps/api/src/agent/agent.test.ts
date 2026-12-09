@@ -1,0 +1,470 @@
+import { afterAll, describe, expect, test } from "bun:test"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import {
+  AgentBusyError,
+  AgentError,
+  AgentRunner,
+  runAgent
+} from "./agent"
+import { FILE_TOOLS } from "./fileTools"
+import type {
+  ChatMessage,
+  ProviderClient,
+  ProviderEvent,
+  ToolDefinition
+} from "./types"
+import { WorkspaceManager } from "./workspace"
+
+const roots: string[] = []
+
+async function setup() {
+  const base = await mkdtemp(path.join(tmpdir(), "proclus-agent-"))
+  roots.push(base)
+
+  const template = path.join(base, "template")
+  await mkdir(path.join(template, "src"), { recursive: true })
+  await writeFile(path.join(template, "package.json"), '{"name":"demo"}\n')
+  await writeFile(path.join(template, "src", "App.tsx"), "export default function App() { return null }\n")
+
+  const manager = new WorkspaceManager({
+    rootDir: path.join(base, "workspaces"),
+    templateDir: template
+  })
+  const projectId = "project-1"
+  const dir = await manager.ensure(projectId)
+
+  return { manager, projectId, dir }
+}
+
+type Script = {
+  turns: ProviderEvent[][]
+  calls: ChatMessage[][]
+  tools: ToolDefinition[][]
+}
+
+// A tiny stand-in for a real model. Each call consumes one scripted turn and
+// records what the loop sent, which is enough to test the wiring without a key.
+function scriptedProvider(script: Script): ProviderClient {
+  return {
+    async *stream(messages, tools) {
+      script.calls.push(structuredClone(messages))
+      script.tools.push(structuredClone(tools))
+
+      const turn = script.turns.shift()
+      if (!turn) throw new Error("script ran out of turns")
+
+      for (const event of turn) yield event
+    }
+  }
+}
+
+function newScript(turns: ProviderEvent[][]): Script {
+  return { turns, calls: [], tools: [] }
+}
+
+afterAll(async () => {
+  await Promise.all(
+    roots.map((root) => rm(root, { recursive: true, force: true }))
+  )
+})
+
+describe("runAgent", () => {
+  test("returns a plain answer and records the turn", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([
+      [
+        { type: "text", delta: "Hello" },
+        { type: "text", delta: " there" },
+        { type: "done", finishReason: "stop", reasoning: "" }
+      ]
+    ])
+    const events: string[] = []
+
+    const result = await runAgent(projectId, "say hi", {
+      manager,
+      provider: scriptedProvider(script),
+      onEvent: (event) => {
+        events.push(event.type)
+      }
+    })
+
+    expect(result.text).toBe("Hello there")
+    expect(result.finishReason).toBe("stop")
+    expect(result.steps).toBe(1)
+    expect(result.messages.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant"
+    ])
+    expect(result.messages[1]).toEqual({ role: "user", content: "say hi" })
+    expect(result.messages[2]).toEqual({
+      role: "assistant",
+      content: "Hello there"
+    })
+    expect(events).toEqual(["text", "text", "done"])
+    expect(script.tools[0]?.map((tool) => tool.name)).toEqual(
+      FILE_TOOLS.map((tool) => tool.name)
+    )
+  })
+
+  test("runs a tool then finishes with a second model turn", async () => {
+    const { manager, projectId, dir } = await setup()
+    const script = newScript([
+      [
+        { type: "text", delta: "Writing the app" },
+        {
+          type: "tool_call",
+          call: {
+            id: "call_1",
+            name: "write_file",
+            arguments: {
+              path: "src/App.tsx",
+              content: "export default function App() { return <p>hi</p> }\n"
+            }
+          }
+        },
+        {
+          type: "done",
+          finishReason: "tool_calls",
+          reasoning: "plan the files",
+          usage: {
+            promptTokens: 10,
+            completionTokens: 5,
+            totalTokens: 15
+          }
+        }
+      ],
+      [
+        { type: "text", delta: "Done" },
+        {
+          type: "done",
+          finishReason: "stop",
+          reasoning: "",
+          usage: {
+            promptTokens: 20,
+            completionTokens: 2,
+            totalTokens: 22
+          }
+        }
+      ]
+    ])
+    const events: string[] = []
+
+    const result = await runAgent(projectId, "build it", {
+      manager,
+      provider: scriptedProvider(script),
+      onEvent: (event) => {
+        events.push(
+          event.type === "tool_start"
+            ? `${event.type}:${event.name}:${event.target ?? ""}`
+            : event.type
+        )
+      }
+    })
+
+    expect(result.text).toBe("Done")
+    expect(result.steps).toBe(2)
+    expect(result.usage).toEqual({
+      promptTokens: 30,
+      completionTokens: 7,
+      totalTokens: 37
+    })
+    expect(await readFile(path.join(dir, "src", "App.tsx"), "utf8")).toBe(
+      "export default function App() { return <p>hi</p> }\n"
+    )
+    expect(events).toEqual([
+      "text",
+      "tool_start:write_file:src/App.tsx",
+      "tool_result",
+      "text",
+      "done"
+    ])
+
+    const assistant = script.calls[1]?.[2]
+    expect(assistant?.role).toBe("assistant")
+    if (assistant?.role !== "assistant" || typeof assistant.content === "string") {
+      throw new Error("expected a structured assistant turn")
+    }
+    expect(assistant.content.text).toBe("Writing the app")
+    expect(assistant.content.reasoning).toBe("plan the files")
+    expect(assistant.content.toolCalls[0]?.name).toBe("write_file")
+
+    const toolTurn = script.calls[1]?.[3]
+    expect(toolTurn?.role).toBe("tool")
+    if (toolTurn?.role !== "tool") throw new Error("expected a tool turn")
+    expect(toolTurn.content[0]?.ok).toBe(true)
+  })
+
+  test("keeps going after a failed tool call", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([
+      [
+        {
+          type: "tool_call",
+          call: {
+            id: "call_1",
+            name: "read_file",
+            arguments: { path: "missing.txt" }
+          }
+        },
+        { type: "done", finishReason: "tool_calls", reasoning: "" }
+      ],
+      [
+        { type: "text", delta: "That file is missing" },
+        { type: "done", finishReason: "stop", reasoning: "" }
+      ]
+    ])
+
+    const result = await runAgent(projectId, "read it", {
+      manager,
+      provider: scriptedProvider(script)
+    })
+
+    expect(result.text).toBe("That file is missing")
+    expect(result.steps).toBe(2)
+
+    const toolTurn = script.calls[1]?.[3]
+    if (toolTurn?.role !== "tool") throw new Error("expected a tool turn")
+    expect(toolTurn.content[0]?.ok).toBe(false)
+    expect(toolTurn.content[0]?.content).toContain("file not found")
+  })
+
+  test("prepends stored history before the new prompt", async () => {
+    const { manager, projectId } = await setup()
+    const history: ChatMessage[] = [
+      { role: "user", content: "old prompt" },
+      { role: "assistant", content: "old answer" }
+    ]
+    const script = newScript([
+      [
+        { type: "text", delta: "new answer" },
+        { type: "done", finishReason: "stop", reasoning: "" }
+      ]
+    ])
+
+    const result = await runAgent(projectId, "new prompt", {
+      manager,
+      provider: scriptedProvider(script),
+      history
+    })
+
+    expect(script.calls[0]?.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user"
+    ])
+    expect(script.calls[0]?.[3]).toEqual({
+      role: "user",
+      content: "new prompt"
+    })
+    expect(result.messages.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user",
+      "assistant"
+    ])
+  })
+
+  test("hands each complete turn to the save callback", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([
+      [
+        {
+          type: "tool_call",
+          call: {
+            id: "call_1",
+            name: "write_file",
+            arguments: { path: "note.txt", content: "x" }
+          }
+        },
+        { type: "done", finishReason: "tool_calls", reasoning: "" }
+      ],
+      [
+        { type: "text", delta: "saved" },
+        { type: "done", finishReason: "stop", reasoning: "" }
+      ]
+    ])
+    const turns: ChatMessage[][] = []
+
+    await runAgent(projectId, "save it", {
+      manager,
+      provider: scriptedProvider(script),
+      onTurn: (messages) => {
+        turns.push(structuredClone(messages))
+      }
+    })
+
+    expect(turns.map((turn) => turn.map((message) => message.role))).toEqual([
+      ["assistant", "tool"],
+      ["assistant"]
+    ])
+  })
+
+  test("fails when the stream ends without a finish reason", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([[{ type: "text", delta: "cut off" }]])
+
+    await expect(
+      runAgent(projectId, "go", {
+        manager,
+        provider: scriptedProvider(script)
+      })
+    ).rejects.toThrow("without a finish reason")
+  })
+
+  test("fails when tool_calls arrives with no calls", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([
+      [{ type: "done", finishReason: "tool_calls", reasoning: "" }]
+    ])
+
+    await expect(
+      runAgent(projectId, "go", {
+        manager,
+        provider: scriptedProvider(script)
+      })
+    ).rejects.toBeInstanceOf(AgentError)
+  })
+
+  test("stops at the step limit with a follow-up message", async () => {
+    const { manager, projectId, dir } = await setup()
+    const script = newScript([
+      [
+        {
+          type: "tool_call",
+          call: {
+            id: "call_1",
+            name: "write_file",
+            arguments: { path: "note.txt", content: "x" }
+          }
+        },
+        { type: "done", finishReason: "tool_calls", reasoning: "" }
+      ]
+    ])
+    const turns: ChatMessage[][] = []
+
+    const result = await runAgent(projectId, "keep going", {
+      manager,
+      provider: scriptedProvider(script),
+      maxSteps: 1,
+      onTurn: (messages) => {
+        turns.push(structuredClone(messages))
+      }
+    })
+
+    expect(result.finishReason).toBe("length")
+    expect(result.text).toContain("1-step limit")
+    expect(await readFile(path.join(dir, "note.txt"), "utf8")).toBe("x")
+    expect(result.messages.at(-1)).toEqual({
+      role: "assistant",
+      content: result.text
+    })
+    expect(turns.map((turn) => turn.map((message) => message.role))).toEqual([
+      ["assistant", "tool"],
+      ["assistant"]
+    ])
+  })
+
+  test("refuses to start when already aborted", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([])
+    const controller = new AbortController()
+    controller.abort()
+
+    await expect(
+      runAgent(projectId, "go", {
+        manager,
+        provider: scriptedProvider(script),
+        signal: controller.signal
+      })
+    ).rejects.toThrow("stopped")
+
+    expect(script.calls).toHaveLength(0)
+  })
+
+  test("stops after a stream when the signal aborts", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([
+      [
+        { type: "text", delta: "partial" },
+        { type: "done", finishReason: "stop", reasoning: "" }
+      ]
+    ])
+    const controller = new AbortController()
+
+    await expect(
+      runAgent(projectId, "go", {
+        manager,
+        provider: scriptedProvider(script),
+        signal: controller.signal,
+        onEvent: (event) => {
+          if (event.type === "text") controller.abort()
+        }
+      })
+    ).rejects.toThrow("stopped")
+  })
+})
+
+describe("AgentRunner", () => {
+  test("rejects a second build for the same project and clears after finish", async () => {
+    const { manager, projectId } = await setup()
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let started: () => void = () => {}
+    const running = new Promise<void>((resolve) => {
+      started = resolve
+    })
+    let calls = 0
+
+    const provider: ProviderClient = {
+      async *stream() {
+        calls += 1
+        started()
+        await gate
+        yield { type: "text", delta: "done" }
+        yield { type: "done", finishReason: "stop", reasoning: "" }
+      }
+    }
+
+    const runner = new AgentRunner()
+    const first = runner.run(projectId, "first", { manager, provider })
+
+    await running
+    expect(runner.isRunning(projectId)).toBe(true)
+    await expect(
+      runner.run(projectId, "second", { manager, provider })
+    ).rejects.toBeInstanceOf(AgentBusyError)
+
+    release()
+    const result = await first
+
+    expect(result.text).toBe("done")
+    expect(calls).toBe(1)
+    expect(runner.isRunning(projectId)).toBe(false)
+
+    const again = await runner.run(projectId, "third", { manager, provider })
+    expect(again.text).toBe("done")
+    expect(runner.isRunning(projectId)).toBe(false)
+  })
+
+  test("clears the busy flag when a run fails", async () => {
+    const { manager, projectId } = await setup()
+    const provider: ProviderClient = {
+      async *stream() {
+        throw new Error("provider exploded")
+      }
+    }
+    const runner = new AgentRunner()
+
+    await expect(
+      runner.run(projectId, "go", { manager, provider })
+    ).rejects.toThrow("provider exploded")
+    expect(runner.isRunning(projectId)).toBe(false)
+  })
+})
