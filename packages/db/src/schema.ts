@@ -1,5 +1,5 @@
 import { relations } from "drizzle-orm";
-import { pgTable, text, timestamp, boolean, index } from "drizzle-orm/pg-core";
+import { bigserial, boolean, index, jsonb, pgTable, text, timestamp } from "drizzle-orm/pg-core";
 
 // Better auth managed tables.  drizzle adapter reads these at runtime
 
@@ -84,6 +84,51 @@ export const project = pgTable("project", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
+// One row per build request. The transcript hangs off this, so a failed or
+// stopped run still keeps everything the model actually saw and wrote.
+export const agentBuild = pgTable(
+  "agent_build",
+  {
+    id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => project.id, { onDelete: "cascade" }),
+    prompt: text("prompt").notNull(),
+    status: text("status").notNull().default("running"),
+    finishReason: text("finish_reason"),
+    error: text("error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull()
+  },
+  (table) => [index("agent_build_project_id_idx").on(table.projectId)]
+);
+
+// The role sits in its own column so history can be filtered later without
+// opening the JSON. Content keeps the exact provider shape for replay.
+export const agentMessage = pgTable(
+  "agent_message",
+  {
+    id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+    seq: bigserial("seq", { mode: "number" }).notNull(),
+    buildId: text("build_id")
+      .notNull()
+      .references(() => agentBuild.id, { onDelete: "cascade" }),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => project.id, { onDelete: "cascade" }),
+    role: text("role").notNull(),
+    content: jsonb("content").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull()
+  },
+  (table) => [
+    index("agent_message_project_seq_idx").on(table.projectId, table.seq),
+    index("agent_message_build_id_idx").on(table.buildId)
+  ]
+);
+
 export const userRelations = relations(user, ({ many }) => ({
   sessions: many(session),
   accounts: many(account),
@@ -104,11 +149,31 @@ export const accountRelations = relations(account, ({ one }) => ({
 }));
 
 
-export const projectRelations = relations(project, ({ one }) => ({
+export const projectRelations = relations(project, ({ one, many }) => ({
   user: one(user, {
     fields: [project.userId],
-    references: [user.id],
+    references: [user.id]
   }),
+  builds: many(agentBuild)
+}));
+
+export const agentBuildRelations = relations(agentBuild, ({ one, many }) => ({
+  project: one(project, {
+    fields: [agentBuild.projectId],
+    references: [project.id]
+  }),
+  messages: many(agentMessage)
+}));
+
+export const agentMessageRelations = relations(agentMessage, ({ one }) => ({
+  build: one(agentBuild, {
+    fields: [agentMessage.buildId],
+    references: [agentBuild.id]
+  }),
+  project: one(project, {
+    fields: [agentMessage.projectId],
+    references: [project.id]
+  })
 }));
 
 

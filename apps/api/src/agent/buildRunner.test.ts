@@ -1,0 +1,352 @@
+import { afterAll, describe, expect, test } from "bun:test"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { AgentBusyError, AgentRunner } from "./agent"
+import { runTrackedBuild } from "./buildRunner"
+import type {
+  BuildFinish,
+  BuildStatus,
+  MessageBatch,
+  TranscriptStore
+} from "./transcript"
+import type {
+  ChatMessage,
+  FinishReason,
+  ProviderClient,
+  ProviderEvent
+} from "./types"
+import { WorkspaceManager } from "./workspace"
+
+const roots: string[] = []
+
+async function setup() {
+  const base = await mkdtemp(path.join(tmpdir(), "proclus-build-runner-"))
+  roots.push(base)
+
+  const template = path.join(base, "template")
+  await mkdir(path.join(template, "src"), { recursive: true })
+  await writeFile(path.join(template, "package.json"), '{"name":"demo"}\n')
+  await writeFile(
+    path.join(template, "src", "App.tsx"),
+    "export default function App() { return null }\n"
+  )
+
+  const manager = new WorkspaceManager({
+    rootDir: path.join(base, "workspaces"),
+    templateDir: template
+  })
+  const projectId = "project-1"
+  const dir = await manager.ensure(projectId)
+
+  return { manager, projectId, dir }
+}
+
+type StoredBuild = {
+  id: string
+  projectId: string
+  prompt: string
+  status: BuildStatus
+  finishReason?: FinishReason
+  error?: string
+  messages: ChatMessage[]
+}
+
+// Enough of a transcript store to follow the wrapper without Postgres.
+class MemoryStore implements TranscriptStore {
+  builds = new Map<string, StoredBuild>()
+  batches: MessageBatch[] = []
+  history: ChatMessage[] = []
+  historyLoads = 0
+  failNextAppend = false
+  private nextId = 1
+
+  async loadHistory(_projectId: string): Promise<ChatMessage[]> {
+    this.historyLoads += 1
+    return this.history
+  }
+
+  async createBuild(input: { projectId: string; prompt: string }) {
+    const build: StoredBuild = {
+      id: `build_${this.nextId}`,
+      projectId: input.projectId,
+      prompt: input.prompt,
+      status: "running",
+      messages: []
+    }
+    this.nextId += 1
+    this.builds.set(build.id, build)
+    return { id: build.id }
+  }
+
+  async appendMessages(input: MessageBatch) {
+    if (this.failNextAppend) {
+      this.failNextAppend = false
+      throw new Error("write failed")
+    }
+
+    const build = this.builds.get(input.buildId)
+    if (!build) throw new Error("missing build")
+
+    this.batches.push(input)
+    build.messages.push(...input.messages)
+  }
+
+  async finishBuild(input: BuildFinish) {
+    const build = this.builds.get(input.buildId)
+    if (!build) throw new Error("missing build")
+
+    build.status = input.status
+    build.finishReason = input.finishReason
+    build.error = input.error
+  }
+
+  onlyBuild(): StoredBuild {
+    const builds = [...this.builds.values()]
+    if (builds.length !== 1) {
+      throw new Error(`expected one build, got ${builds.length}`)
+    }
+    return builds[0]!
+  }
+}
+
+type Script = {
+  turns: ProviderEvent[][]
+  calls: ChatMessage[][]
+}
+
+function scriptedProvider(script: Script): ProviderClient {
+  return {
+    async *stream(messages) {
+      script.calls.push(structuredClone(messages))
+
+      const turn = script.turns.shift()
+      if (!turn) throw new Error("script ran out of turns")
+
+      for (const event of turn) yield event
+    }
+  }
+}
+
+afterAll(async () => {
+  await Promise.all(
+    roots.map((root) => rm(root, { recursive: true, force: true }))
+  )
+})
+
+describe("runTrackedBuild", () => {
+  test("loads history, saves each turn, and marks the build done", async () => {
+    const { manager, projectId, dir } = await setup()
+    const store = new MemoryStore()
+    store.history = [
+      { role: "user", content: "old prompt" },
+      { role: "assistant", content: "old answer" }
+    ]
+    const script: Script = {
+      turns: [
+        [
+          { type: "text", delta: "working" },
+          {
+            type: "tool_call",
+            call: {
+              id: "call_1",
+              name: "write_file",
+              arguments: {
+                path: "src/App.tsx",
+                content: "export default function App() { return <p>hi</p> }\n"
+              }
+            }
+          },
+          {
+            type: "done",
+            finishReason: "tool_calls",
+            reasoning: "plan"
+          }
+        ],
+        [
+          { type: "text", delta: "all set" },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ]
+      ],
+      calls: []
+    }
+    const runner = new AgentRunner()
+
+    const result = await runTrackedBuild(projectId, "add a timer", {
+      manager,
+      provider: scriptedProvider(script),
+      store,
+      runner
+    })
+
+    expect(result.buildId).toBe("build_1")
+    expect(result.result.text).toBe("all set")
+    expect(store.historyLoads).toBe(1)
+
+    const build = store.onlyBuild()
+    expect(build.prompt).toBe("add a timer")
+    expect(build.status).toBe("done")
+    expect(build.finishReason).toBe("stop")
+    expect(build.error).toBeUndefined()
+    expect(build.messages.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "tool",
+      "assistant"
+    ])
+
+    expect(store.batches.map((batch) => batch.messages.length)).toEqual([
+      1,
+      2,
+      1
+    ])
+
+    const assistant = build.messages[1]
+    if (assistant?.role !== "assistant" || typeof assistant.content === "string") {
+      throw new Error("expected a structured assistant turn")
+    }
+    expect(assistant.content.text).toBe("working")
+    expect(assistant.content.reasoning).toBe("plan")
+    expect(assistant.content.toolCalls[0]?.name).toBe("write_file")
+
+    const tool = build.messages[2]
+    if (tool?.role !== "tool") throw new Error("expected a tool turn")
+    expect(tool.content[0]?.ok).toBe(true)
+
+    expect(await readFile(path.join(dir, "src", "App.tsx"), "utf8")).toBe(
+      "export default function App() { return <p>hi</p> }\n"
+    )
+
+    const firstCall = script.calls[0]
+    expect(firstCall?.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user"
+    ])
+    expect(firstCall?.[1]).toEqual({ role: "user", content: "old prompt" })
+    expect(firstCall?.[2]).toEqual({
+      role: "assistant",
+      content: "old answer"
+    })
+    expect(firstCall?.[3]).toEqual({ role: "user", content: "add a timer" })
+  })
+
+  test("marks the build failed when the provider throws", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const runner = new AgentRunner()
+    const provider: ProviderClient = {
+      async *stream() {
+        throw new Error("provider down")
+      }
+    }
+
+    await expect(
+      runTrackedBuild(projectId, "go", {
+        manager,
+        provider,
+        store,
+        runner
+      })
+    ).rejects.toThrow("provider down")
+
+    const build = store.onlyBuild()
+    expect(build.status).toBe("error")
+    expect(build.error).toBe("provider down")
+    expect(build.messages).toHaveLength(1)
+    expect(build.messages[0]).toEqual({ role: "user", content: "go" })
+  })
+
+  test("marks the build stopped when the signal is aborted", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const runner = new AgentRunner()
+    const controller = new AbortController()
+    controller.abort()
+    const script: Script = { turns: [], calls: [] }
+
+    await expect(
+      runTrackedBuild(projectId, "stop", {
+        manager,
+        provider: scriptedProvider(script),
+        store,
+        runner,
+        signal: controller.signal
+      })
+    ).rejects.toThrow("stopped")
+
+    expect(store.onlyBuild().status).toBe("stopped")
+    expect(script.calls).toHaveLength(0)
+  })
+
+  test("does not create a second build while one is running", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const runner = new AgentRunner()
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let started: () => void = () => {}
+    const running = new Promise<void>((resolve) => {
+      started = resolve
+    })
+    const provider: ProviderClient = {
+      async *stream() {
+        started()
+        await gate
+        yield { type: "text", delta: "ok" }
+        yield { type: "done", finishReason: "stop", reasoning: "" }
+      }
+    }
+
+    const first = runTrackedBuild(projectId, "first", {
+      manager,
+      provider,
+      store,
+      runner
+    })
+
+    await running
+    await expect(
+      runTrackedBuild(projectId, "second", {
+        manager,
+        provider,
+        store,
+        runner
+      })
+    ).rejects.toBeInstanceOf(AgentBusyError)
+
+    expect(store.builds.size).toBe(1)
+
+    release()
+    const result = await first
+
+    expect(result.result.text).toBe("ok")
+    expect(store.onlyBuild().status).toBe("done")
+  })
+
+  test("marks the build failed when a message cannot be saved", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    store.failNextAppend = true
+    const runner = new AgentRunner()
+    const script: Script = { turns: [], calls: [] }
+
+    await expect(
+      runTrackedBuild(projectId, "go", {
+        manager,
+        provider: scriptedProvider(script),
+        store,
+        runner
+      })
+    ).rejects.toThrow("write failed")
+
+    const build = store.onlyBuild()
+    expect(build.status).toBe("error")
+    expect(build.error).toBe("write failed")
+    expect(build.messages).toHaveLength(0)
+    expect(script.calls).toHaveLength(0)
+  })
+})
