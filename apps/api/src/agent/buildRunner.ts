@@ -7,6 +7,7 @@ import {
 } from "./agent"
 import {
   postgresTranscripts,
+  type BuildStatus,
   type TranscriptStore
 } from "./transcript"
 import type { ChatMessage } from "./types"
@@ -19,6 +20,11 @@ export type TrackedBuildResult = {
   result: AgentRunResult
 }
 
+export type StartedBuild = {
+  buildId: string
+  completion: Promise<AgentRunResult>
+}
+
 export type TrackedBuildOptions = Omit<AgentRunOptions, "history" | "onTurn"> & {
   runner?: AgentRunner
   store?: TranscriptStore
@@ -29,6 +35,18 @@ export async function runTrackedBuild(
   prompt: string,
   options: TrackedBuildOptions = {}
 ): Promise<TrackedBuildResult> {
+  const started = await startTrackedBuild(projectId, prompt, options)
+  const result = await started.completion
+  return { buildId: started.buildId, result }
+}
+
+// Creates the build and starts the run without waiting for the model. the
+// caller can return the id to the browser and let the stream carry progress.
+export async function startTrackedBuild(
+  projectId: string,
+  prompt: string,
+  options: TrackedBuildOptions = {}
+): Promise<StartedBuild> {
   const {
     runner = agentRunner,
     store = postgresTranscripts,
@@ -36,8 +54,7 @@ export async function runTrackedBuild(
   } = options
 
   // Check before touching the database, otherwise a duplicate request leaves
-  // behind a build row that never had a chance to run
-
+  // behind a build row that never had a chance to run.
   if (runner.isRunning(projectId)) {
     throw new AgentBusyError(projectId)
   }
@@ -52,42 +69,54 @@ export async function runTrackedBuild(
       projectId,
       messages: [userMessage]
     })
-
-    const result = await runner.run(projectId, prompt, {
-      ...runOptions,
-      history,
-      onTurn: (messages) =>
-        store.appendMessages({ buildId: build.id, projectId, messages })
-    })
-
-    await store.finishBuild({
-      buildId: build.id,
-      status: "done",
-      finishReason: result.finishReason
-
-    })
-
-    return { buildId: build.id, result }
   } catch (error) {
-    const status = runOptions.signal?.aborted ? "stopped" : "error"
-
-    // The original failure matters more than a cleanup failure.
     await store
       .finishBuild({
         buildId: build.id,
-        status,
+        status: failureStatus(runOptions.signal),
         error: errorMessage(error)
-      })
-      .catch(() => {})
-
+      }).catch(() => {})
     throw error
   }
+
+  const completion = (async () => {
+    try {
+      const result = await runner.run(projectId, prompt, {
+        ...runOptions,
+        history,
+        onTurn: (messages) =>
+          store.appendMessages({ buildId: build.id, projectId, messages })
+      })
+
+      await store.finishBuild({
+        buildId: build.id,
+        status: "done",
+        finishReason: result.finishReason
+      })
+
+      return result
+    } catch (error) {
+      // The original failure matters more than a cleanup failure.
+      await store
+        .finishBuild({
+          buildId: build.id,
+          status: failureStatus(runOptions.signal),
+          error: errorMessage(error)
+        })
+        .catch(() => {})
+
+      throw error
+    }
+  })()
+
+  return { buildId: build.id, completion }
+}
+
+function failureStatus(signal?: AbortSignal): BuildStatus {
+  return signal?.aborted ? "stopped" : "error"
 }
 
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
   return message.slice(0, 2000)
 }
-
-
-
