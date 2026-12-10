@@ -1,17 +1,427 @@
-import { ArrowLeft, ExternalLink, RotateCw } from 'lucide-react'
-import type { Project } from '@/lib/api'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  ArrowLeft,
+  ArrowUp,
+  Check,
+  CircleAlert,
+  ExternalLink,
+  FilePlus2,
+  FileText,
+  FolderOpen,
+  LoaderCircle,
+  Pencil,
+  RotateCw,
+  Trash2,
+  WifiOff,
+  Wrench,
+  X
+} from 'lucide-react'
+import { API, authed, postJSON, type Project } from '@/lib/api'
+import {
+  addTool,
+  appendText,
+  historyToFeed,
+  resumeWindow,
+  setBuildError,
+  setToolResult,
+  type BuildEvent,
+  type FeedItem,
+  type StoredMessage,
+  type ToolPart
+} from '@/lib/agent'
 
-// The project workspace: conversation on the left, the generated app on the right.
-// The agent stream and live preview arrive in the next phase.
+// Give a lost stream a few missed heartbeats before calling the build offline.
+const STALE_STREAM_MS = 15_000
+
+type PreviewState =
+  | { status: 'starting'; url: null }
+  | { status: 'ready'; url: string }
+  | { status: 'error'; url: null; message: string }
+
+// The project workspace: conversation on the left, the generated app on the
+// right. History comes from Postgres, live turns from the project event stream.
 export function Builder({
   project,
   firstPrompt,
-  onBack,
+  onBack
 }: {
   project: Project
   firstPrompt?: string
   onBack: () => void
 }) {
+  const [feed, setFeed] = useState<FeedItem[]>([])
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [draft, setDraft] = useState('')
+  const [working, setWorkingState] = useState(false)
+  const [connection, setConnection] = useState<'idle' | 'live' | 'lost'>('idle')
+  const [preview, setPreview] = useState<PreviewState>({ status: 'starting', url: null })
+  const [previewKey, setPreviewKey] = useState(0)
+
+  const workingRef = useRef(false)
+  const sourceRef = useRef<EventSource | null>(null)
+  const previewRequestRef = useRef(0)
+  const skipRef = useRef<{ textLength: number; toolIds: Set<string> } | null>(null)
+  const sendingRef = useRef(false)
+  const startedRef = useRef(false)
+  const bootedRef = useRef<string | null>(null)
+  const staleRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const stickRef = useRef(true)
+
+  const setWorking = useCallback((value: boolean) => {
+    workingRef.current = value
+    setWorkingState(value)
+  }, [])
+
+  const clearStale = useCallback(() => {
+    if (!staleRef.current) return
+    clearTimeout(staleRef.current)
+    staleRef.current = null
+  }, [])
+
+  const closeStream = useCallback(() => {
+    clearStale()
+    sourceRef.current?.close()
+    sourceRef.current = null
+  }, [clearStale])
+
+  // Ask the API for the project preview. Repeated calls reuse the same server,
+  // and a newer request wins so a slow answer cannot replace a fresh one.
+  const loadPreview = useCallback(async () => {
+    const request = previewRequestRef.current + 1
+    previewRequestRef.current = request
+
+    try {
+      const res = await postJSON(`/projects/${project.id}/preview`, {})
+      if (previewRequestRef.current !== request) return
+
+      const body = (await res.json().catch(() => null)) as {
+        url?: string
+        message?: string
+      } | null
+
+      if (!res.ok) {
+        setPreview({
+          status: 'error',
+          url: null,
+          message: previewFailure(res.status, body?.message)
+        })
+        return
+      }
+
+      if (!body?.url) {
+        setPreview({
+          status: 'error',
+          url: null,
+          message: 'The preview did not return an address.'
+        })
+        return
+      }
+
+      setPreview({ status: 'ready', url: body.url })
+      setPreviewKey((current) => current + 1)
+    } catch {
+      if (previewRequestRef.current !== request) return
+
+      setPreview({
+        status: 'error',
+        url: null,
+        message: 'Could not reach the preview server. Try again.'
+      })
+    }
+  }, [project.id])
+
+  const onStreamEvent = useCallback(
+    (event: BuildEvent) => {
+      switch (event.type) {
+        case 'attached':
+          setConnection('live')
+          setWorking(event.status === 'running')
+          break
+
+        case 'text': {
+          const skip = skipRef.current
+          let delta = event.delta
+
+          if (skip && skip.textLength > 0) {
+            if (delta.length <= skip.textLength) {
+              skip.textLength -= delta.length
+              break
+            }
+
+            delta = delta.slice(skip.textLength)
+            skip.textLength = 0
+          }
+          if (delta) setFeed((current) => appendText(current, delta))
+          break
+        }
+
+        case 'tool_start':
+          if (skipRef.current?.toolIds.has(event.id)) break
+          setFeed((current) =>
+            addTool(current, {
+              id: event.id,
+              name: event.name,
+              target: event.target
+            })
+          )
+          break
+
+        case 'tool_result':
+          if (skipRef.current?.toolIds.has(event.id)) break
+          setFeed((current) => setToolResult(current, event.id, event.ok))
+          break
+
+          
+        case 'done':
+          setWorking(false)
+          setConnection('idle')
+          closeStream()
+          void loadPreview()
+          break
+
+        case 'build_failed':
+          setFeed((current) => setBuildError(current, event.message))
+          setWorking(false)
+          setConnection('idle')
+          closeStream()
+          break
+
+        case 'reasoning':
+        case 'ping':
+          break
+      }
+    },
+    [closeStream, loadPreview, setWorking]
+  )
+
+  const connect = useCallback(() => {
+    closeStream()
+
+    const source = new EventSource(`${API}/projects/${project.id}/events`, {
+      withCredentials: true
+    })
+    sourceRef.current = source
+
+    source.onopen = () => {
+      if (sourceRef.current !== source) return
+      setConnection('live')
+    }
+
+    source.onmessage = (message) => {
+      if (sourceRef.current !== source) return
+
+      clearStale()
+      setConnection('live')
+
+      const event = parseEvent(message.data)
+      if (event) onStreamEvent(event)
+    }
+
+    source.onerror = () => {
+      if (sourceRef.current !== source) return
+
+      setConnection('lost')
+
+      // No channel means no build to watch. Stop the browser retry loop.
+      if (!workingRef.current) {
+        source.close()
+        sourceRef.current = null
+        setConnection('idle')
+        return
+      }
+
+      if (staleRef.current) return
+
+      staleRef.current = setTimeout(() => {
+        staleRef.current = null
+        if (sourceRef.current !== source) return
+
+        source.close()
+        sourceRef.current = null
+        setWorking(false)
+        setConnection('idle')
+      }, STALE_STREAM_MS)
+    }
+  }, [clearStale, closeStream, onStreamEvent, project.id, setWorking])
+
+  const startBuild = useCallback(
+    async (prompt: string): Promise<boolean> => {
+      const text = prompt.trim()
+      if (!text || sendingRef.current) return false
+
+      sendingRef.current = true
+      stickRef.current = true
+      setNotice(null)
+      setWorking(true)
+      setConnection('idle')
+      skipRef.current = null
+      closeStream()
+
+      const key = `prompt-${Date.now()}`
+      setFeed((current) => [...current, { key, prompt: text, assistant: [] }])
+
+      try {
+        const res = await postJSON(`/projects/${project.id}/builds`, { prompt: text })
+
+        if (res.status === 409) {
+          setFeed((current) => current.filter((item) => item.key !== key))
+          setWorking(false)
+          setNotice('A build is already running for this project.')
+          connect()
+          return false
+        }
+
+        if (!res.ok) {
+          setWorking(false)
+          setFeed((current) => setBuildError(current, startFailure(res.status)))
+          return false
+        }
+
+        connect()
+        return true
+      } catch {
+        setWorking(false)
+        setFeed((current) =>
+          setBuildError(
+            current,
+            'Could not reach the builder. Check the server and try again.'
+          )
+        )
+        return false
+      } finally {
+        sendingRef.current = false
+      }
+    },
+    [closeStream, connect, project.id, setWorking]
+  )
+
+  useEffect(() => {
+    let alive = true
+
+    if (bootedRef.current !== project.id) {
+      bootedRef.current = project.id
+      startedRef.current = false
+    }
+
+    // The reset waits a tick so React does not see state writes in the effect
+    // body. The history fetch is asynchronous, so nothing can race the reset.
+    queueMicrotask(() => {
+      if (!alive) return
+      setLoading(true)
+      setLoadError(null)
+      setNotice(null)
+      setWorking(false)
+      setFeed([])
+      skipRef.current = null
+      closeStream()
+    })
+
+    void (async () => {
+      let history: StoredMessage[] = []
+
+      try {
+        const res = await fetch(`${API}/projects/${project.id}/messages`, authed)
+        if (!res.ok) throw new Error(String(res.status))
+        history = (await res.json()) as StoredMessage[]
+      } catch {
+        if (alive) setLoadError('Could not load earlier messages.')
+      }
+
+      if (!alive) return
+
+      const items = historyToFeed(history)
+      const window = resumeWindow(history)
+
+      setFeed(items)
+      skipRef.current = {
+        textLength: window.textLength,
+        toolIds: new Set(window.toolIds)
+      }
+      setLoading(false)
+      connect()
+
+      // A fresh project carries the prompt from the home screen. Start it once,
+      // after history loads, so a refresh mid-build does not start a duplicate.
+      if (firstPrompt && items.length === 0 && !startedRef.current) {
+        startedRef.current = true
+        void startBuild(firstPrompt)
+      }
+    })()
+
+    return () => {
+      alive = false
+      closeStream()
+    }
+  }, [closeStream, connect, firstPrompt, project.id, setWorking, startBuild])
+
+  // Start the preview as soon as the builder opens. The API reuses a running
+  // server, so StrictMode's second setup is harmless.
+  useEffect(() => {
+    let alive = true
+
+    queueMicrotask(() => {
+      if (alive) void loadPreview()
+    })
+
+    return () => {
+      alive = false
+      previewRequestRef.current += 1
+    }
+  }, [loadPreview])
+
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el || !stickRef.current) return
+    el.scrollTop = el.scrollHeight
+  }, [feed, working, loading])
+
+  function trackScroll() {
+    const el = scrollRef.current
+    if (!el) return
+    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64
+  }
+
+  async function send() {
+    const text = draft.trim()
+    if (!text || workingRef.current || sendingRef.current) return
+
+    setDraft('')
+    const started = await startBuild(text)
+    if (!started) setDraft(text)
+  }
+
+  function retryPreview() {
+    setPreview({ status: 'starting', url: null })
+    void loadPreview()
+  }
+
+  const state = loading
+    ? 'loading'
+    : working
+      ? connection === 'lost'
+        ? 'lost'
+        : 'working'
+      : 'ready'
+
+  const stateLabel =
+    state === 'loading'
+      ? 'Loading'
+      : state === 'lost'
+        ? 'Reconnecting'
+        : state === 'working'
+          ? 'Working'
+          : 'Ready'
+
+  const stateDot =
+    state === 'lost'
+      ? 'bg-destructive'
+      : state === 'working'
+        ? 'animate-pulse bg-brand'
+        : 'bg-muted-foreground/40'
+
   return (
     <div className="grid h-dvh grid-rows-[minmax(0,1fr)_minmax(0,1fr)] bg-background text-foreground md:grid-cols-[420px_minmax(0,1fr)] md:grid-rows-1">
       <aside className="flex min-h-0 flex-col border-b border-border md:border-r md:border-b-0">
@@ -24,23 +434,111 @@ export function Builder({
             <ArrowLeft className="size-4" />
           </button>
           <span className="truncate text-sm font-medium">{project.name}</span>
+          <span className="ml-auto flex shrink-0 items-center gap-1.5 font-mono text-[10px] tracking-[0.12em] text-muted-foreground uppercase">
+            <span className={`size-1.5 rounded-full ${stateDot}`} />
+            {stateLabel}
+          </span>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6">
-          {firstPrompt ? (
-            <div className="ml-auto max-w-[85%] rounded-[10px] bg-card px-4 py-3 text-sm leading-relaxed">
-              {firstPrompt}
+        <div
+          ref={scrollRef}
+          onScroll={trackScroll}
+          className="min-h-0 flex-1 overflow-y-auto px-4 py-6"
+        >
+          {loadError ? (
+            <div className="mb-4 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
+              <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+              <span>{loadError}</span>
+            </div>
+          ) : null}
+
+          {loading ? (
+            <div className="space-y-4">
+              <div className="ml-auto h-16 w-2/3 animate-pulse rounded-[10px] bg-card" />
+              <div className="h-24 w-full animate-pulse rounded-[10px] bg-card" />
+            </div>
+          ) : feed.length === 0 ? (
+            <div className="grid h-full place-items-center px-6 text-center">
+              <div>
+                <p className="font-mono text-[11px] tracking-[0.18em] text-brand uppercase">
+                  Builder
+                </p>
+                <p className="mt-3 max-w-[280px] text-sm leading-relaxed text-muted-foreground">
+                  Describe the change you want. The agent reads and edits the project as it
+                  works.
+                </p>
+              </div>
             </div>
           ) : (
-            <div className="grid h-full place-items-center text-center">
-              <p className="text-sm text-muted-foreground">No conversation yet.</p>
+            <div className="space-y-8">
+              {feed.map((item, index) => (
+                <div key={item.key} className="space-y-4">
+                  <div className="flex justify-end">
+                    <div className="max-w-[85%] rounded-[10px] bg-card px-4 py-3 text-sm leading-relaxed break-words whitespace-pre-wrap">
+                      {item.prompt}
+                    </div>
+                  </div>
+                  <AssistantBlock
+                    item={item}
+                    live={working && index === feed.length - 1}
+                  />
+                </div>
+              ))}
             </div>
           )}
         </div>
 
+        {connection === 'lost' && working ? (
+          <div className="flex shrink-0 items-center gap-2 border-t border-border bg-brand-soft px-4 py-2 text-xs text-brand">
+            <WifiOff className="size-3.5 shrink-0" />
+            Connection lost. Reconnecting...
+          </div>
+        ) : null}
+
         <div className="shrink-0 border-t border-border p-3">
-          <div className="rounded-[10px] border border-input bg-card px-4 py-3">
-            <p className="text-sm text-muted-foreground">The builder is not connected yet.</p>
+          {notice ? (
+            <div className="mb-2 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
+              <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+              <span>{notice}</span>
+            </div>
+          ) : null}
+
+          <div className="rounded-[10px] border border-input bg-card px-3 pt-2.5 pb-2 transition-colors focus-within:border-foreground/30">
+            <textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  void send()
+                }
+              }}
+              rows={2}
+              maxLength={4000}
+              aria-label="Message the builder"
+              placeholder={
+                working
+                  ? 'The builder is working...'
+                  : 'Describe a change, fix, or new feature'
+              }
+              className="block w-full resize-none bg-transparent text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
+            />
+            <div className="mt-1 flex items-center justify-between gap-3">
+              <span className="text-[11px] text-muted-foreground">
+                {working
+                  ? 'Wait for this build to finish'
+                  : 'Enter to send, Shift+Enter for a new line'}
+              </span>
+              <button
+                type="button"
+                onClick={() => void send()}
+                disabled={!draft.trim() || working}
+                aria-label="Send message"
+                className="grid size-8 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+              >
+                <ArrowUp className="size-4" />
+              </button>
+            </div>
           </div>
         </div>
       </aside>
@@ -49,49 +547,237 @@ export function Builder({
         <div className="flex h-full flex-col overflow-hidden rounded-[10px] border border-border bg-card shadow-[0_24px_48px_-24px_rgb(0_0_0/0.8)]">
           <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-4">
             <div className="flex items-center gap-2 font-mono text-xs text-muted-foreground">
-              <span className="size-1.5 rounded-full bg-brand" />
+              <span
+                className={`size-1.5 rounded-full ${
+                  preview.status === 'ready'
+                    ? 'bg-brand'
+                    : preview.status === 'starting'
+                      ? 'animate-pulse bg-brand'
+                      : 'bg-destructive'
+                }`}
+              />
               <span>Preview</span>
+              <span className="text-muted-foreground/60">
+                {preview.status === 'ready'
+                  ? 'Live'
+                  : preview.status === 'starting'
+                    ? 'Starting'
+                    : 'Offline'}
+              </span>
             </div>
             <div className="flex items-center gap-1 text-muted-foreground">
               <button
-                disabled
+                type="button"
+                onClick={() => void loadPreview()}
+                disabled={preview.status !== 'ready'}
                 aria-label="Reload preview"
                 className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
               >
                 <RotateCw className="size-4" />
               </button>
-              <button
-                disabled
-                aria-label="Open preview in a new tab"
-                className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
-              >
-                <ExternalLink className="size-4" />
-              </button>
+              {preview.status === 'ready' ? (
+                <a
+                  href={preview.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  aria-label="Open preview in a new tab"
+                  className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <ExternalLink className="size-4" />
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  aria-label="Open preview in a new tab"
+                  className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+                >
+                  <ExternalLink className="size-4" />
+                </button>
+              )}
             </div>
           </div>
 
           <div className="relative flex-1 bg-background">
-            <div
-              className="absolute inset-0"
-              style={{
-                backgroundImage:
-                  'radial-gradient(circle, rgb(237 236 236 / 0.08) 1px, transparent 1px)',
-                backgroundSize: '18px 18px',
-              }}
-            />
-            <div className="relative grid h-full place-items-center px-6 text-center">
-              <div>
-                <p className="font-mono text-[11px] tracking-[0.18em] text-brand uppercase">
-                  Waiting
-                </p>
-                <p className="mt-3 text-sm text-muted-foreground">
-                  Your app will appear here.
-                </p>
-              </div>
-            </div>
+            {preview.status === 'ready' ? (
+              <iframe
+                key={previewKey}
+                src={preview.url}
+                title={`${project.name} preview`}
+                className="absolute inset-0 size-full border-0 bg-white"
+              />
+            ) : (
+              <>
+                <div
+                  className="absolute inset-0"
+                  style={{
+                    backgroundImage:
+                      'radial-gradient(circle, rgb(237 236 236 / 0.08) 1px, transparent 1px)',
+                    backgroundSize: '18px 18px'
+                  }}
+                />
+                <div className="relative grid h-full place-items-center px-6 text-center">
+                  {preview.status === 'starting' ? (
+                    <div>
+                      <LoaderCircle className="mx-auto size-5 animate-spin text-brand" />
+                      <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-brand uppercase">
+                        Starting
+                      </p>
+                      <p className="mt-2 text-sm text-muted-foreground">
+                        Bringing the preview up.
+                      </p>
+                    </div>
+                  ) : (
+                    <div>
+                      <CircleAlert className="mx-auto size-5 text-destructive" />
+                      <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-destructive uppercase">
+                        Offline
+                      </p>
+                      <p className="mt-2 max-w-[280px] text-sm leading-relaxed text-muted-foreground">
+                        {preview.message}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={retryPreview}
+                        className="mt-4 rounded-md border border-input bg-card px-3 py-1.5 text-xs font-medium transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        Try again
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         </div>
       </main>
     </div>
   )
+}
+
+function AssistantBlock({ item, live }: { item: FeedItem; live: boolean }) {
+  const hasContent = item.assistant.length > 0 || item.error || live
+  if (!hasContent) return null
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center gap-1.5 font-mono text-[10px] tracking-[0.14em] text-muted-foreground uppercase">
+        <span className="size-1.5 rounded-full bg-brand" />
+        Builder
+      </div>
+
+      {item.assistant.map((part, index) =>
+        part.kind === 'text' ? (
+          <p
+            key={`text-${index}`}
+            className="text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground/90"
+          >
+            {part.text}
+          </p>
+        ) : (
+          <ToolRow key={part.id} tool={part} live={live} />
+        )
+      )}
+
+      {item.error ? (
+        <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
+          <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+          <span>{item.error}</span>
+        </div>
+      ) : null}
+
+      {live ? (
+        <div className="flex items-center gap-2 text-sm text-muted-foreground">
+          <span className="relative flex size-2">
+            <span className="absolute inline-flex size-full animate-ping rounded-full bg-brand/60" />
+            <span className="relative inline-flex size-2 rounded-full bg-brand" />
+          </span>
+          Working
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function ToolRow({ tool, live }: { tool: ToolPart; live: boolean }) {
+  return (
+    <div className="flex items-center gap-2 rounded-md border border-border bg-card/40 px-2.5 py-1.5 text-xs">
+      <ToolIcon name={tool.name} />
+      <span className="shrink-0 text-muted-foreground">{toolVerb(tool)}</span>
+      {tool.target ? (
+        <span className="truncate font-mono text-[11px] text-foreground/75">
+          {tool.target}
+        </span>
+      ) : null}
+      <span className="ml-auto shrink-0">
+        {tool.ok === undefined ? (
+          live ? (
+            <LoaderCircle className="size-3.5 animate-spin text-muted-foreground" />
+          ) : (
+            <CircleAlert className="size-3.5 text-muted-foreground" />
+          )
+        ) : tool.ok ? (
+          <Check className="size-3.5 text-success" />
+        ) : (
+          <X className="size-3.5 text-destructive" />
+        )}
+      </span>
+    </div>
+  )
+}
+
+function ToolIcon({ name }: { name: string }) {
+  const className = 'size-3.5 shrink-0 text-muted-foreground'
+
+  switch (name) {
+    case 'list_files':
+      return <FolderOpen className={className} />
+    case 'read_file':
+      return <FileText className={className} />
+    case 'write_file':
+      return <FilePlus2 className={className} />
+    case 'edit_file':
+      return <Pencil className={className} />
+    case 'delete_file':
+      return <Trash2 className={className} />
+    default:
+      return <Wrench className={className} />
+  }
+}
+
+function toolVerb(tool: ToolPart) {
+  switch (tool.name) {
+    case 'list_files':
+      return tool.target ? 'Listed' : 'Listed files'
+    case 'read_file':
+      return 'Read'
+    case 'write_file':
+      return 'Wrote'
+    case 'edit_file':
+      return 'Edited'
+    case 'delete_file':
+      return 'Deleted'
+    default:
+      return tool.name
+  }
+}
+
+function parseEvent(data: string): BuildEvent | null {
+  try {
+    return JSON.parse(data) as BuildEvent
+  } catch {
+    return null
+  }
+}
+
+function startFailure(status: number) {
+  if (status === 401) return 'Your session ended. Sign in again to keep building.'
+  if (status === 404) return 'This project is no longer available.'
+  return 'The builder could not start this build. Try again.'
+}
+
+function previewFailure(status: number, message?: string) {
+  if (status === 401) return 'Your session ended. Sign in again to see the preview.'
+  if (status === 404) return 'This project is no longer available.'
+  return message || 'The preview could not start. Try again.'
 }
