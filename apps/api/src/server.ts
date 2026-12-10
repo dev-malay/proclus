@@ -1,13 +1,29 @@
 import { Elysia, t } from "elysia";
 import { cors } from "@elysiajs/cors";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { db, project } from "@repo/db";
 import { auth, githubEnabled, WEB_ORIGIN } from "./auth";
+import { AgentBusyError } from "./agent/agent";
+import { startTrackedBuild } from "./agent/buildRunner";
+import {
+  closeLive,
+  createEventQueue,
+  finishLive,
+  getLive,
+  publish,
+  startLive,
+  subscribe,
+  unsubscribe,
+  type StreamEvent
+} from "./agent/liveSessions";
+import { sseResponse } from "./agent/sse";
+import { postgresTranscripts } from "./agent/transcript";
 import { workspaces } from "./agent/workspace";
 import { getSession } from "./session";
 
 
 const PORT = 4000;
+const HEARTBEAT_MS = 8_000;
 
 export const app = new Elysia()
   // credentials +explicit origin so the browser sends/accepts auth cookies corss
@@ -16,7 +32,7 @@ export const app = new Elysia()
   .mount(auth.handler)
   // What the signin screen needs to know before anyone is signed in
   .get("/config", () => ({
-    github: githubEnabled,
+    github: githubEnabled
   }))
   .get("/health", () => ({ status: "ok" }))
   // List the signed-in user's projects, newest first.
@@ -33,7 +49,7 @@ export const app = new Elysia()
         id: project.id,
         name: project.name,
         createdAt: project.createdAt,
-        updatedAt: project.updatedAt,
+        updatedAt: project.updatedAt
       })
       .from(project)
       .where(eq(project.userId, session.user.id))
@@ -57,7 +73,7 @@ export const app = new Elysia()
           id: project.id,
           name: project.name,
           createdAt: project.createdAt,
-          updatedAt: project.updatedAt,
+          updatedAt: project.updatedAt
         });
 
       if (!row) {
@@ -82,10 +98,175 @@ export const app = new Elysia()
     },
     {
       body: t.Object({
-        name: t.String({ minLength: 1, maxLength: 100, pattern: "\\S" })})
+        name: t.String({ minLength: 1, maxLength: 100, pattern: "\\S" })
+      })
     }
   )
+  // Start a build for one project. The response comes back as soon as the
+  // build row exists; progress arrives on the project event stream.
+  .post(
+    "/projects/:id/builds",
+    async ({ params, request, body, set }) => {
+      const session = await getSession(request.headers);
+
+      if (!session) {
+        set.status = 401;
+        return { error: "unauthorized" };
+      }
+
+      if (!(await ownsProject(session.user.id, params.id))) {
+        set.status = 404;
+        return { error: "project_not_found" };
+      }
+
+      let live: ReturnType<typeof startLive>;
+
+      try {
+        live = startLive(params.id);
+      } catch (error) {
+        if (error instanceof AgentBusyError) {
+          set.status = 409;
+          return { error: "build_in_progress" };
+        }
+
+        console.error("build channel failed", error);
+        set.status = 500;
+        return { error: "build_failed" };
+      }
+
+      try {
+        const started = await startTrackedBuild(params.id, body.prompt.trim(), {
+          onEvent: (event) => publish(live, event)
+        });
+        live.buildId = started.buildId;
+
+        void started.completion.then(
+          () => finishLive(live, "done"),
+          (error) => {
+            publish(live, {
+              type: "build_failed",
+              message: safeMessage(error)
+            });
+            finishLive(live, "error");
+          }
+        );
+
+        set.status = 202;
+        return { buildId: started.buildId, status: "running" };
+      } catch (error) {
+        closeLive(live);
+
+        if (error instanceof AgentBusyError) {
+          set.status = 409;
+          return { error: "build_in_progress" };
+        }
+
+        console.error("build start failed", error);
+        set.status = 500;
+        return { error: "build_failed" };
+      }
+    },
+    {
+      body: t.Object({
+        prompt: t.String({ minLength: 1, maxLength: 4_000, pattern: "\\S" })
+      })
+    }
+  )
+  // SSE feed for the project's active build. Saved history is loaded from
+  // /messages; `after` (or Last-Event-ID) resumes from the in-memory buffer.
+  .get("/projects/:id/events", async ({ params, request, set }) => {
+    const session = await getSession(request.headers);
+
+    if (!session) {
+      set.status = 401;
+      return { error: "unauthorized" };
+    }
+
+    if (!(await ownsProject(session.user.id, params.id))) {
+      set.status = 404;
+      return { error: "project_not_found" };
+    }
+
+    const live = getLive(params.id);
+
+    // A project with no running or recently finished build has nothing to send.
+    if (!live) return new Response(null, { status: 204 });
+
+    const queue = createEventQueue<StreamEvent>();
+    const subscriber = {
+      push: (event: StreamEvent) => queue.push(event),
+      end: () => queue.finish()
+    };
+    const { attached, replay } = subscribe(live, subscriber, readAfter(request));
+
+    queue.push(attached);
+    for (const event of replay) queue.push(event);
+    if (live.status !== "running") queue.finish();
+
+    const heartbeat = setInterval(
+      () => queue.push({ type: "ping" }),
+      HEARTBEAT_MS
+    );
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(heartbeat);
+      unsubscribe(live, subscriber);
+    };
+
+    return sseResponse(queue, request.signal, cleanup);
+  })
+  // Saved chat for the builder. The live stream only carries the current run.
+  .get("/projects/:id/messages", async ({ params, request, set }) => {
+    const session = await getSession(request.headers);
+
+    if (!session) {
+      set.status = 401;
+      return { error: "unauthorized" };
+    }
+
+    if (!(await ownsProject(session.user.id, params.id))) {
+      set.status = 404;
+      return { error: "project_not_found" };
+    }
+
+    try {
+      return await postgresTranscripts.loadHistory(params.id);
+    } catch (error) {
+      console.error("message load failed", error);
+      set.status = 500;
+      return { error: "messages_failed" };
+    }
+  })
   .listen(PORT);
   
 
 console.log(`api server -> http://localhost:${PORT}`);
+
+async function ownsProject(userId: string, projectId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: project.id })
+    .from(project)
+    .where(and(eq(project.id, projectId), eq(project.userId, userId)))
+    .limit(1);
+
+  return Boolean(row);
+}
+
+function readAfter(request: Request): number | undefined {
+  const url = new URL(request.url);
+  const raw =
+    url.searchParams.get("after") ?? request.headers.get("last-event-id");
+
+  if (!raw) return undefined;
+
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function safeMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.slice(0, 500);
+}

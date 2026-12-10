@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { AgentBusyError, AgentRunner } from "./agent"
-import { runTrackedBuild } from "./buildRunner"
+import { runTrackedBuild, startTrackedBuild } from "./buildRunner"
 import type {
   BuildFinish,
   BuildStatus,
@@ -135,6 +135,48 @@ afterAll(async () => {
 })
 
 describe("runTrackedBuild", () => {
+  test("returns the build id before the run finishes", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const runner = new AgentRunner()
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let started: () => void = () => {}
+    const running = new Promise<void>((resolve) => {
+      started = resolve
+    })
+    const provider: ProviderClient = {
+      async *stream() {
+        started()
+        await gate
+        yield { type: "text", delta: "done" }
+        yield { type: "done", finishReason: "stop", reasoning: "" }
+      }
+    }
+
+    const build = await startTrackedBuild(projectId, "go", {
+      manager,
+      provider,
+      store,
+      runner
+    })
+
+    expect(build.buildId).toBe("build_1")
+    await running
+
+    const current = store.onlyBuild()
+    expect(current.status).toBe("running")
+    expect(current.messages).toEqual([{ role: "user", content: "go" }])
+
+    release()
+    const result = await build.completion
+
+    expect(result.text).toBe("done")
+    expect(store.onlyBuild().status).toBe("done")
+  })
+
   test("loads history, saves each turn, and marks the build done", async () => {
     const { manager, projectId, dir } = await setup()
     const store = new MemoryStore()
