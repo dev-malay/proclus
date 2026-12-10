@@ -19,6 +19,7 @@ import {
 import { sseResponse } from "./agent/sse";
 import { postgresTranscripts } from "./agent/transcript";
 import { workspaces } from "./agent/workspace";
+import { previews } from "./preview/preview";
 import { getSession } from "./session";
 
 
@@ -238,6 +239,31 @@ export const app = new Elysia()
       console.error("message load failed", error);
       set.status = 500;
       return { error: "messages_failed" };
+    }
+  })
+  // Start the project's local dev server, or return the one already running.
+  .post("/projects/:id/preview", async ({ params, request, set }) => {
+    const session = await getSession(request.headers);
+
+    if (!session) {
+      set.status = 401;
+      return { error: "unauthorized" };
+    }
+
+    if (!(await ownsProject(session.user.id, params.id))) {
+      set.status = 404;
+      return { error: "project_not_found" };
+    }
+
+    try {
+      return await previews.start(params.id);
+    } catch (error) {
+      console.error("preview start failed", error);
+      set.status = 500;
+      return {
+        error: "preview_failed",
+        message: "The preview could not start. Try again."
+      };
     }
   })
   .listen(PORT);

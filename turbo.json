@@ -22,6 +22,7 @@
         "WORKSPACES_DIR",
         "WORKSPACE_TEMPLATE_DIR",
         "LIVE_BUILD_TTL_MS",
+        "PREVIEW_IDLE_TTL_MS",
         "DEEPSEEK_API_KEY",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",

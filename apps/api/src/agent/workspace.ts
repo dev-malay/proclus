@@ -22,6 +22,7 @@ const IGNORED_NAMES = new Set([
   ".turbo",
   ".git",
   ".build",
+  ".vite-preview",
   ".DS_Store",
   "Thumbs.db",
   "bun.lock",
@@ -64,6 +65,12 @@ export class WorkspaceManager {
   dirFor(projectId: string): string {
     assertProjectId(projectId);
     return path.join(this.rootDir, projectId);
+  }
+
+  // The source folder for new workspaces. The preview server links the
+  // template's installed packages into a workspace.
+  templateRoot(): string {
+    return this.templateDir;
   }
 
   // Resolve a project-relative path for the file tools. Absolute paths and
