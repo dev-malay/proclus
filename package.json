@@ -2,7 +2,7 @@
   "private": true,
   "scripts": {
     "build": "turbo run build",
-    "dev": "turbo run dev --filter=api --filter=web",
+    "dev": "turbo run dev --filter=api --filter=@repo/web",
     "lint": "turbo run lint",
     "test": "turbo run test"
   },

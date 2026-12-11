@@ -24,7 +24,7 @@ export function LoginScreen({ onSignup }: { onSignup: () => void }) {
     })
     setBusy(false)
     if (res.error) {
-      setError('That email and password didnt match. Try again.')
+      setError('That email and password didn\'t match. Try again.')
     }
   }
 
@@ -102,7 +102,7 @@ export function LoginScreen({ onSignup }: { onSignup: () => void }) {
             {busy ? 'Signing in…' : 'Sign in'}
           </button>
           <p className="text-center text-xs text-muted-foreground">
-            Dont have an account?{' '}
+            Don't have an account?{' '}
             <button
               type="button"
               onClick={onSignup}
