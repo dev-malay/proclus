@@ -1,5 +1,5 @@
 import { relations } from "drizzle-orm";
-import { bigserial, boolean, index, jsonb, pgTable, text, timestamp } from "drizzle-orm/pg-core";
+import { bigserial, boolean, index, integer, jsonb, pgTable, text, timestamp } from "drizzle-orm/pg-core";
 
 // Better auth managed tables.  drizzle adapter reads these at runtime
 
@@ -129,6 +129,31 @@ export const agentMessage = pgTable(
   ]
 );
 
+// frozen copy of a project's workspace
+// files under SNAPSHOTS_DIR; history stats on the row
+export const projectSnapshot = pgTable(
+  "project_snapshot",
+  {
+    id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => project.id, { onDelete: "cascade" }),
+    buildId: text("build_id").references(() => agentBuild.id, {
+      onDelete: "set null"
+    }),
+    label: text("label").notNull(),
+    fileCount: integer("file_count").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    manifestHash: text("manifest_hash").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    restoredAt: timestamp("restored_at", { withTimezone: true })
+  },
+  (table) => [
+    index("project_snapshot_project_created_idx").on(table.projectId, table.createdAt),
+    index("project_snapshot_build_id_idx").on(table.buildId)
+  ]
+);
+
 export const userRelations = relations(user, ({ many }) => ({
   sessions: many(session),
   accounts: many(account),
@@ -154,7 +179,8 @@ export const projectRelations = relations(project, ({ one, many }) => ({
     fields: [project.userId],
     references: [user.id]
   }),
-  builds: many(agentBuild)
+  builds: many(agentBuild),
+  snapshots: many(projectSnapshot)
 }));
 
 export const agentBuildRelations = relations(agentBuild, ({ one, many }) => ({
@@ -162,7 +188,19 @@ export const agentBuildRelations = relations(agentBuild, ({ one, many }) => ({
     fields: [agentBuild.projectId],
     references: [project.id]
   }),
-  messages: many(agentMessage)
+  messages: many(agentMessage),
+  snapshots: many(projectSnapshot)
+}));
+
+export const projectSnapshotRelations = relations(projectSnapshot, ({ one }) => ({
+  project: one(project, {
+    fields: [projectSnapshot.projectId],
+    references: [project.id]
+  }),
+  build: one(agentBuild, {
+    fields: [projectSnapshot.buildId],
+    references: [agentBuild.id]
+  })
 }));
 
 export const agentMessageRelations = relations(agentMessage, ({ one }) => ({
