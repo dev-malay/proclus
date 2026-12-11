@@ -11,6 +11,7 @@ import {
   type TranscriptStore
 } from "./transcript"
 import type { ChatMessage } from "./types"
+import { snapshotManager } from "../snapshots/manager"
 
 // Wraps a normal agent run with a build row and a saved transcript. The loop
 // stays unaware of Postgres, and the store can be swapped in tests.
@@ -25,10 +26,20 @@ export type StartedBuild = {
   completion: Promise<AgentRunResult>
 }
 
+export type SnapshotWriter = {
+  create(
+    projectId: string,
+    input: { label: string; buildId?: string | null }
+  ): Promise<unknown>
+}
+
 export type TrackedBuildOptions = Omit<AgentRunOptions, "history" | "onTurn"> & {
   runner?: AgentRunner
   store?: TranscriptStore
+  snapshots?: SnapshotWriter
 }
+
+const SNAPSHOT_LABEL_MAX = 120
 
 export async function runTrackedBuild(
   projectId: string,
@@ -50,6 +61,7 @@ export async function startTrackedBuild(
   const {
     runner = agentRunner,
     store = postgresTranscripts,
+    snapshots = snapshotManager,
     ...runOptions
   } = options
 
@@ -94,6 +106,16 @@ export async function startTrackedBuild(
         finishReason: result.finishReason
       })
 
+      try {
+        await snapshots.create(projectId, {
+          buildId: build.id,
+          label: snapshotLabel(prompt)
+        })
+      } catch (error) {
+        // snapshot failure must not fail the build
+        console.error("snapshot creation failed", error)
+      }
+
       return result
     } catch (error) {
       // The original failure matters more than a cleanup failure.
@@ -119,4 +141,10 @@ function failureStatus(signal?: AbortSignal): BuildStatus {
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
   return message.slice(0, 2000)
+}
+
+export function snapshotLabel(prompt: string): string {
+  const text = prompt.trim().replace(/\s+/g, " ")
+  if (text.length <= SNAPSHOT_LABEL_MAX) return text
+  return `${text.slice(0, SNAPSHOT_LABEL_MAX - 3)}...`
 }

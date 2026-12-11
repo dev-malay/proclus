@@ -3,7 +3,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { AgentBusyError, AgentRunner } from "./agent"
-import { runTrackedBuild, startTrackedBuild } from "./buildRunner"
+import {
+  runTrackedBuild,
+  snapshotLabel,
+  startTrackedBuild
+} from "./buildRunner"
 import type {
   BuildFinish,
   BuildStatus,
@@ -110,6 +114,33 @@ class MemoryStore implements TranscriptStore {
   }
 }
 
+type SnapshotCall = {
+  projectId: string
+  label: string
+  buildId?: string | null
+}
+
+class MemorySnapshots {
+  calls: SnapshotCall[] = []
+  fail = false
+  statusAtCreate: Array<BuildStatus | undefined> = []
+
+  constructor(
+    private readonly status: () => BuildStatus | undefined = () => undefined
+  ) {}
+
+  async create(
+    projectId: string,
+    input: { label: string; buildId?: string | null }
+  ) {
+    if (this.fail) throw new Error("snapshot failed")
+
+    this.calls.push({ projectId, ...input })
+    this.statusAtCreate.push(this.status())
+    return null
+  }
+}
+
 type Script = {
   turns: ProviderEvent[][]
   calls: ChatMessage[][]
@@ -138,6 +169,7 @@ describe("runTrackedBuild", () => {
   test("returns the build id before the run finishes", async () => {
     const { manager, projectId } = await setup()
     const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
     const runner = new AgentRunner()
     let release: () => void = () => {}
     const gate = new Promise<void>((resolve) => {
@@ -160,7 +192,8 @@ describe("runTrackedBuild", () => {
       manager,
       provider,
       store,
-      runner
+      runner,
+      snapshots
     })
 
     expect(build.buildId).toBe("build_1")
@@ -180,6 +213,7 @@ describe("runTrackedBuild", () => {
   test("loads history, saves each turn, and marks the build done", async () => {
     const { manager, projectId, dir } = await setup()
     const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
     store.history = [
       { role: "user", content: "old prompt" },
       { role: "assistant", content: "old answer" }
@@ -218,7 +252,8 @@ describe("runTrackedBuild", () => {
       manager,
       provider: scriptedProvider(script),
       store,
-      runner
+      runner,
+      snapshots
     })
 
     expect(result.buildId).toBe("build_1")
@@ -274,9 +309,83 @@ describe("runTrackedBuild", () => {
     expect(firstCall?.[3]).toEqual({ role: "user", content: "add a timer" })
   })
 
+  test("creates one snapshot after a successful build", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots(() => store.onlyBuild().status)
+    const runner = new AgentRunner()
+    const script: Script = {
+      turns: [
+        [
+          { type: "text", delta: "done" },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ]
+      ],
+      calls: []
+    }
+
+    await runTrackedBuild(projectId, "  add   a timer  ", {
+      manager,
+      provider: scriptedProvider(script),
+      store,
+      runner,
+      snapshots
+    })
+
+    expect(snapshots.calls).toEqual([
+      {
+        projectId,
+        label: "add a timer",
+        buildId: "build_1"
+      }
+    ])
+    expect(snapshots.statusAtCreate).toEqual(["done"])
+  })
+
+  test("keeps the build done when snapshot creation fails", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
+    snapshots.fail = true
+    const runner = new AgentRunner()
+    const script: Script = {
+      turns: [
+        [
+          { type: "text", delta: "done" },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ]
+      ],
+      calls: []
+    }
+    const original = console.error
+    let errors = 0
+    console.error = () => {
+      errors += 1
+    }
+
+    try {
+      const result = await runTrackedBuild(projectId, "go", {
+        manager,
+        provider: scriptedProvider(script),
+        store,
+        runner,
+        snapshots
+      })
+
+      expect(result.result.text).toBe("done")
+    } finally {
+      console.error = original
+    }
+
+    expect(store.onlyBuild().status).toBe("done")
+    expect(snapshots.calls).toHaveLength(0)
+    expect(errors).toBe(1)
+  })
+
   test("marks the build failed when the provider throws", async () => {
     const { manager, projectId } = await setup()
     const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
     const runner = new AgentRunner()
     const provider: ProviderClient = {
       async *stream() {
@@ -289,7 +398,8 @@ describe("runTrackedBuild", () => {
         manager,
         provider,
         store,
-        runner
+        runner,
+        snapshots
       })
     ).rejects.toThrow("provider down")
 
@@ -298,11 +408,13 @@ describe("runTrackedBuild", () => {
     expect(build.error).toBe("provider down")
     expect(build.messages).toHaveLength(1)
     expect(build.messages[0]).toEqual({ role: "user", content: "go" })
+    expect(snapshots.calls).toHaveLength(0)
   })
 
   test("marks the build stopped when the signal is aborted", async () => {
     const { manager, projectId } = await setup()
     const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
     const runner = new AgentRunner()
     const controller = new AbortController()
     controller.abort()
@@ -314,17 +426,20 @@ describe("runTrackedBuild", () => {
         provider: scriptedProvider(script),
         store,
         runner,
+        snapshots,
         signal: controller.signal
       })
     ).rejects.toThrow("stopped")
 
     expect(store.onlyBuild().status).toBe("stopped")
     expect(script.calls).toHaveLength(0)
+    expect(snapshots.calls).toHaveLength(0)
   })
 
   test("does not create a second build while one is running", async () => {
     const { manager, projectId } = await setup()
     const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
     const runner = new AgentRunner()
     let release: () => void = () => {}
     const gate = new Promise<void>((resolve) => {
@@ -347,7 +462,8 @@ describe("runTrackedBuild", () => {
       manager,
       provider,
       store,
-      runner
+      runner,
+      snapshots
     })
 
     await running
@@ -356,7 +472,8 @@ describe("runTrackedBuild", () => {
         manager,
         provider,
         store,
-        runner
+        runner,
+        snapshots
       })
     ).rejects.toBeInstanceOf(AgentBusyError)
 
@@ -367,11 +484,13 @@ describe("runTrackedBuild", () => {
 
     expect(result.result.text).toBe("ok")
     expect(store.onlyBuild().status).toBe("done")
+    expect(snapshots.calls).toHaveLength(1)
   })
 
   test("marks the build failed when a message cannot be saved", async () => {
     const { manager, projectId } = await setup()
     const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
     store.failNextAppend = true
     const runner = new AgentRunner()
     const script: Script = { turns: [], calls: [] }
@@ -381,7 +500,8 @@ describe("runTrackedBuild", () => {
         manager,
         provider: scriptedProvider(script),
         store,
-        runner
+        runner,
+        snapshots
       })
     ).rejects.toThrow("write failed")
 
@@ -390,5 +510,16 @@ describe("runTrackedBuild", () => {
     expect(build.error).toBe("write failed")
     expect(build.messages).toHaveLength(0)
     expect(script.calls).toHaveLength(0)
+    expect(snapshots.calls).toHaveLength(0)
+  })
+})
+
+describe("snapshotLabel", () => {
+  test("collapses whitespace and caps the label", () => {
+    expect(snapshotLabel("  add\n a  timer ")).toBe("add a timer")
+
+    const label = snapshotLabel("x".repeat(140))
+    expect(label.length).toBe(120)
+    expect(label.endsWith("...")).toBe(true)
   })
 })
