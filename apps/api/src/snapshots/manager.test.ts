@@ -48,6 +48,16 @@ function createStore() {
           (row) => row.projectId === projectId && row.id === snapshotId
         ) ?? null
       );
+    },
+
+    async markRestored(projectId, snapshotId, restoredAt) {
+      const row = rows.find(
+        (item) => item.projectId === projectId && item.id === snapshotId
+      );
+      if (!row) throw new Error("missing snapshot");
+
+      row.restoredAt = restoredAt;
+      return row;
     }
   };
 
@@ -206,5 +216,18 @@ describe("SnapshotManager", () => {
     expect(
       await stat(storage.dirFor(projectId, "snapshot-1")).catch(() => null)
     ).toBeNull();
+  });
+
+  test("marks a snapshot restored", async () => {
+    const { manager, workspaces } = await setup();
+    const projectId = "project-1";
+    await workspaces.ensure(projectId);
+    const row = await manager.create(projectId, { label: "first" });
+    const at = new Date("2026-02-01T00:00:00.000Z");
+
+    const restored = await manager.markRestored(projectId, row.id, at);
+
+    expect(restored.restoredAt).toEqual(at);
+    expect(await manager.get(projectId, row.id)).toEqual(restored);
   });
 });

@@ -11,7 +11,7 @@ import {
 } from "./storage";
 
 // snapshot creation and history queries
-// wekeep sql behind the store interface so callers stay testable
+// sql stays behind the store interface so callers stay testable
 
 export type SnapshotRecord = {
   id: string;
@@ -36,6 +36,11 @@ export type SnapshotStore = {
   insert(input: NewSnapshot): Promise<SnapshotRecord>;
   list(projectId: string): Promise<SnapshotRecord[]>;
   find(projectId: string, snapshotId: string): Promise<SnapshotRecord | null>;
+  markRestored(
+    projectId: string,
+    snapshotId: string,
+    restoredAt: Date
+  ): Promise<SnapshotRecord>;
 };
 
 export type SnapshotManagerOptions = {
@@ -94,6 +99,23 @@ export const postgresSnapshots: SnapshotStore = {
       .limit(1);
 
     return row ?? null;
+  },
+
+  async markRestored(projectId, snapshotId, restoredAt) {
+    const [row] = await db
+      .update(projectSnapshot)
+      .set({ restoredAt })
+      .where(
+        and(
+          eq(projectSnapshot.projectId, projectId),
+          eq(projectSnapshot.id, snapshotId)
+        )
+      )
+      .returning(snapshotColumns);
+
+    if (!row) throw new SnapshotError("could not mark snapshot restored");
+
+    return row;
   }
 };
 
@@ -157,6 +179,14 @@ export class SnapshotManager {
 
   get(projectId: string, snapshotId: string): Promise<SnapshotRecord | null> {
     return this.store.find(projectId, snapshotId);
+  }
+
+  markRestored(
+    projectId: string,
+    snapshotId: string,
+    restoredAt: Date = this.now()
+  ): Promise<SnapshotRecord> {
+    return this.store.markRestored(projectId, snapshotId, restoredAt);
   }
 }
 
