@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { snapshotSummaries } from "./history";
+import { snapshotSummaries, snapshotSummary } from "./history";
 import type { SnapshotRecord } from "./manager";
 
 const createdAt = new Date("2026-01-01T00:00:00.000Z");
@@ -56,5 +56,19 @@ describe("snapshotSummaries", () => {
 
     expect(row).not.toHaveProperty("projectId");
     expect(row).not.toHaveProperty("manifestHash");
+  });
+});
+
+describe("snapshotSummary", () => {
+  test("maps one snapshot to the public fields", () => {
+    expect(snapshotSummary(first)).toEqual({
+      id: "snapshot-1",
+      buildId: "build-1",
+      label: "first",
+      fileCount: 3,
+      sizeBytes: 120,
+      createdAt,
+      restoredAt: null
+    });
   });
 });
