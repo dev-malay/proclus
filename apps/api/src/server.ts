@@ -21,8 +21,9 @@ import { postgresTranscripts } from "./agent/transcript";
 import { workspaces } from "./agent/workspace";
 import { previews } from "./preview/preview";
 import { getSession } from "./session";
-import { snapshotSummaries } from "./snapshots/history";
+import { snapshotSummaries, snapshotSummary } from "./snapshots/history";
 import { snapshotManager } from "./snapshots/manager";
+import { SnapshotNotFoundError, snapshotRestore } from "./snapshots/restore";
 
 
 const PORT = 4000;
@@ -265,6 +266,44 @@ export const app = new Elysia()
       return { error: "snapshots_failed" };
     }
   })
+  // restore a snapshot and keep the current files in a safety snapshot
+  .post(
+    "/projects/:id/snapshots/:snapshotId/restore",
+    async ({ params, request, set }) => {
+      const session = await getSession(request.headers);
+
+      if (!session) {
+        set.status = 401;
+        return { error: "unauthorized" };
+      }
+
+      if (!(await ownsProject(session.user.id, params.id))) {
+        set.status = 404;
+        return { error: "project_not_found" };
+      }
+
+      try {
+        const result = await snapshotRestore.restore(
+          params.id,
+          params.snapshotId
+        );
+
+        return {
+          snapshot: snapshotSummary(result.snapshot),
+          safetySnapshot: snapshotSummary(result.safetySnapshot)
+        };
+      } catch (error) {
+        if (error instanceof SnapshotNotFoundError) {
+          set.status = 404;
+          return { error: "snapshot_not_found" };
+        }
+
+        console.error("snapshot restore failed", error);
+        set.status = 500;
+        return { error: "restore_failed" };
+      }
+    }
+  )
   // Start the project's local dev server, or return the one already running.
   .post("/projects/:id/preview", async ({ params, request, set }) => {
     const session = await getSession(request.headers);

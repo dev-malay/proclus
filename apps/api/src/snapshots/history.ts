@@ -11,8 +11,8 @@ export type SnapshotSummary = {
   restoredAt: Date | null;
 };
 
-export function snapshotSummaries(rows: SnapshotRecord[]): SnapshotSummary[] {
-  return rows.map((row) => ({
+export function snapshotSummary(row: SnapshotRecord): SnapshotSummary {
+  return {
     id: row.id,
     buildId: row.buildId,
     label: row.label,
@@ -20,5 +20,9 @@ export function snapshotSummaries(rows: SnapshotRecord[]): SnapshotSummary[] {
     sizeBytes: row.sizeBytes,
     createdAt: row.createdAt,
     restoredAt: row.restoredAt
-  }));
+  };
+}
+
+export function snapshotSummaries(rows: SnapshotRecord[]): SnapshotSummary[] {
+  return rows.map(snapshotSummary);
 }
