@@ -92,8 +92,10 @@ export class SnapshotRestoreService {
     );
 
     // safety snapshot before any file change
+    // keep the restore target so retention cannot remove it
     const safetySnapshot = await this.snapshots.create(projectId, {
-      label: safetyLabel(target.label)
+      label: safetyLabel(target.label),
+      keep: [snapshotId]
     });
 
     await this.previews.stop(projectId);
