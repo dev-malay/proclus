@@ -45,6 +45,16 @@ function createStore() {
       );
     },
 
+    async remove(projectId, snapshotId) {
+      const index = rows.findIndex(
+        (row) => row.projectId === projectId && row.id === snapshotId
+      );
+      if (index === -1) return false;
+
+      rows.splice(index, 1);
+      return true;
+    },
+
     async markRestored(projectId, snapshotId, restoredAt) {
       const row = rows.find(
         (item) => item.projectId === projectId && item.id === snapshotId
@@ -59,7 +69,7 @@ function createStore() {
   return store;
 }
 
-async function setup() {
+async function setup(options: { retentionLimit?: number } = {}) {
   const base = await mkdtemp(path.join(tmpdir(), "proclus-snapshot-restore-"));
   roots.push(base);
 
@@ -83,6 +93,7 @@ async function setup() {
     store,
     storage,
     workspaces,
+    retentionLimit: options.retentionLimit,
     now: () => new Date(Date.parse("2026-01-01T00:00:00.000Z") + tick++ * 1000),
     newId: () => `snapshot-${++sequence}`
   });
@@ -189,6 +200,51 @@ describe("SnapshotRestoreService", () => {
     expect(result.snapshot.restoredAt).toEqual(restoredAt);
     expect(result.safetySnapshot.label).toBe("Before restore: first");
     expect(store.rows).toHaveLength(2);
+  });
+
+  test("keeps the restore target when retention runs", async () => {
+    const { service, manager, workspaces, storage, store, restoredAt } =
+      await setup({ retentionLimit: 2 });
+    const projectId = "project-1";
+    await workspaces.ensure(projectId);
+
+    await writeWorkspace(
+      workspaces,
+      projectId,
+      "src/App.tsx",
+      "target version\n"
+    );
+    const target = await manager.create(projectId, { label: "first" });
+    await writeWorkspace(
+      workspaces,
+      projectId,
+      "src/App.tsx",
+      "second version\n"
+    );
+    const second = await manager.create(projectId, { label: "second" });
+    await writeWorkspace(
+      workspaces,
+      projectId,
+      "src/App.tsx",
+      "current version\n"
+    );
+
+    const result = await service.restore(projectId, target.id);
+
+    expect(
+      await readWorkspace(workspaces, projectId, "src/App.tsx")
+    ).toBe("target version\n");
+    expect(store.rows.map((row) => row.id)).toEqual([
+      target.id,
+      second.id,
+      result.safetySnapshot.id
+    ]);
+    expect(await manager.get(projectId, target.id)).toMatchObject({
+      restoredAt
+    });
+    expect(
+      await stat(storage.dirFor(projectId, target.id)).catch(() => null)
+    ).not.toBeNull();
   });
 
   test("keeps ignored entries when clearing the workspace", async () => {

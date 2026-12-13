@@ -30,12 +30,15 @@ export type NewSnapshot = Omit<SnapshotRecord, "restoredAt">;
 export type CreateSnapshotInput = {
   label: string;
   buildId?: string | null;
+  // snapshot ids kept when retention runs
+  keep?: string[];
 };
 
 export type SnapshotStore = {
   insert(input: NewSnapshot): Promise<SnapshotRecord>;
   list(projectId: string): Promise<SnapshotRecord[]>;
   find(projectId: string, snapshotId: string): Promise<SnapshotRecord | null>;
+  remove(projectId: string, snapshotId: string): Promise<boolean>;
   markRestored(
     projectId: string,
     snapshotId: string,
@@ -49,7 +52,10 @@ export type SnapshotManagerOptions = {
   workspaces?: WorkspaceManager;
   now?: () => Date;
   newId?: () => string;
+  retentionLimit?: number;
 };
+
+const DEFAULT_RETENTION_LIMIT = 20;
 
 const snapshotColumns = {
   id: projectSnapshot.id,
@@ -101,6 +107,20 @@ export const postgresSnapshots: SnapshotStore = {
     return row ?? null;
   },
 
+  async remove(projectId, snapshotId) {
+    const rows = await db
+      .delete(projectSnapshot)
+      .where(
+        and(
+          eq(projectSnapshot.projectId, projectId),
+          eq(projectSnapshot.id, snapshotId)
+        )
+      )
+      .returning({ id: projectSnapshot.id });
+
+    return rows.length > 0;
+  },
+
   async markRestored(projectId, snapshotId, restoredAt) {
     const [row] = await db
       .update(projectSnapshot)
@@ -125,6 +145,7 @@ export class SnapshotManager {
   private readonly workspaces: WorkspaceManager;
   private readonly now: () => Date;
   private readonly newId: () => string;
+  private readonly retentionLimit: number;
 
   constructor(options: SnapshotManagerOptions = {}) {
     this.store = options.store ?? postgresSnapshots;
@@ -132,6 +153,9 @@ export class SnapshotManager {
     this.workspaces = options.workspaces ?? defaultWorkspaces;
     this.now = options.now ?? (() => new Date());
     this.newId = options.newId ?? (() => crypto.randomUUID());
+    this.retentionLimit = normalizeRetentionLimit(
+      options.retentionLimit ?? envRetentionLimit()
+    );
   }
 
   // capture first; remove the folder if the row fails
@@ -157,7 +181,7 @@ export class SnapshotManager {
     });
 
     try {
-      return await this.store.insert({
+      const row = await this.store.insert({
         id,
         projectId,
         buildId: input.buildId ?? null,
@@ -167,6 +191,18 @@ export class SnapshotManager {
         manifestHash: capture.manifestHash,
         createdAt
       });
+
+      try {
+        await this.prune(
+          projectId,
+          new Set([...(input.keep ?? []), row.id])
+        );
+      } catch (error) {
+        // retention never fails  new snapshot
+        console.error("snapshot retention failed", error);
+      }
+
+      return row;
     } catch (error) {
       await this.storage.remove(projectId, id).catch(() => {});
       throw error;
@@ -188,6 +224,35 @@ export class SnapshotManager {
   ): Promise<SnapshotRecord> {
     return this.store.markRestored(projectId, snapshotId, restoredAt);
   }
+
+  // remove rows and folders beyond the retention limit
+  private async prune(projectId: string, keep: Set<string>): Promise<void> {
+    const rows = await this.store.list(projectId);
+    const stale = rows.filter(
+      (row, index) => index >= this.retentionLimit && !keep.has(row.id)
+    );
+
+    for (const row of stale) {
+      await this.store.remove(projectId, row.id);
+      await this.storage.remove(projectId, row.id).catch((error) => {
+        console.error(
+          `snapshot folder cleanup failed for "${row.id}"`,
+          error
+        );
+      });
+    }
+  }
+}
+
+function envRetentionLimit(): number {
+  const raw = process.env["SNAPSHOT_RETENTION_LIMIT"]?.trim();
+  return raw ? Number(raw) : DEFAULT_RETENTION_LIMIT;
+}
+
+function normalizeRetentionLimit(value: number): number {
+  return Number.isSafeInteger(value) && value > 0
+    ? value
+    : DEFAULT_RETENTION_LIMIT;
 }
 
 // shared instance

@@ -24,9 +24,11 @@ function createStore() {
   const store: SnapshotStore & {
     rows: SnapshotRecord[];
     failInsert: boolean;
+    failRemove: boolean;
   } = {
     rows,
     failInsert: false,
+    failRemove: false,
 
     async insert(input) {
       if (store.failInsert) throw new Error("insert failed");
@@ -50,6 +52,18 @@ function createStore() {
       );
     },
 
+    async remove(projectId, snapshotId) {
+      if (store.failRemove) throw new Error("remove failed");
+
+      const index = rows.findIndex(
+        (row) => row.projectId === projectId && row.id === snapshotId
+      );
+      if (index === -1) return false;
+
+      rows.splice(index, 1);
+      return true;
+    },
+
     async markRestored(projectId, snapshotId, restoredAt) {
       const row = rows.find(
         (item) => item.projectId === projectId && item.id === snapshotId
@@ -64,7 +78,7 @@ function createStore() {
   return store;
 }
 
-async function setup() {
+async function setup(options: { retentionLimit?: number } = {}) {
   const base = await mkdtemp(path.join(tmpdir(), "proclus-snapshot-manager-"));
   roots.push(base);
 
@@ -97,6 +111,7 @@ async function setup() {
     store,
     storage,
     workspaces,
+    retentionLimit: options.retentionLimit,
     now: () => new Date(Date.parse("2026-01-01T00:00:00.000Z") + tick++ * 1000),
     newId: () => `snapshot-${++sequence}`
   });
@@ -216,6 +231,58 @@ describe("SnapshotManager", () => {
     expect(
       await stat(storage.dirFor(projectId, "snapshot-1")).catch(() => null)
     ).toBeNull();
+  });
+
+  test("keeps only the newest snapshots", async () => {
+    const { manager, workspaces, storage, store } = await setup({
+      retentionLimit: 2
+    });
+    const projectId = "project-1";
+    await workspaces.ensure(projectId);
+
+    const first = await manager.create(projectId, { label: "first" });
+    const second = await manager.create(projectId, { label: "second" });
+    const third = await manager.create(projectId, { label: "third" });
+
+    expect(store.rows.map((row) => row.id)).toEqual([second.id, third.id]);
+    expect((await manager.list(projectId)).map((row) => row.id)).toEqual([
+      third.id,
+      second.id
+    ]);
+    expect(await manager.get(projectId, first.id)).toBeNull();
+    expect(
+      await stat(storage.dirFor(projectId, first.id)).catch(() => null)
+    ).toBeNull();
+    expect(
+      await stat(storage.dirFor(projectId, second.id)).catch(() => null)
+    ).not.toBeNull();
+    expect(
+      await stat(storage.dirFor(projectId, third.id)).catch(() => null)
+    ).not.toBeNull();
+  });
+
+  test("keeps the new snapshot when retention cleanup fails", async () => {
+    const { manager, workspaces, store } = await setup({ retentionLimit: 1 });
+    const projectId = "project-1";
+    await workspaces.ensure(projectId);
+    await manager.create(projectId, { label: "first" });
+    store.failRemove = true;
+    const original = console.error;
+    let errors = 0;
+    console.error = () => {
+      errors += 1;
+    };
+
+    try {
+      const second = await manager.create(projectId, { label: "second" });
+
+      expect(second.label).toBe("second");
+    } finally {
+      console.error = original;
+    }
+
+    expect(errors).toBe(1);
+    expect(store.rows).toHaveLength(2);
   });
 
   test("marks a snapshot restored", async () => {
