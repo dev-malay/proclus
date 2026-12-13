@@ -584,7 +584,7 @@ export function Builder({
                 }
               }}
               rows={2}
-              maxLength={4000}
+              maxLength={100_000}
               aria-label="Message the builder"
               placeholder={
                 working

@@ -172,7 +172,7 @@ export const app = new Elysia()
     },
     {
       body: t.Object({
-        prompt: t.String({ minLength: 1, maxLength: 4_000, pattern: "\\S" })
+        prompt: t.String({ minLength: 1, maxLength: 100_000, pattern: "\\S" })
       })
     }
   )
