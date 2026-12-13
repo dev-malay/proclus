@@ -8,6 +8,7 @@ import {
   FilePlus2,
   FileText,
   FolderOpen,
+  History,
   LoaderCircle,
   Pencil,
   RotateCw,
@@ -16,7 +17,14 @@ import {
   Wrench,
   X
 } from 'lucide-react'
-import { API, authed, postJSON, type Project } from '@/lib/api'
+import {
+  API,
+  authed,
+  listSnapshots,
+  postJSON,
+  type Project,
+  type Snapshot
+} from '@/lib/api'
 import {
   addTool,
   appendText,
@@ -58,10 +66,15 @@ export function Builder({
   const [connection, setConnection] = useState<'idle' | 'live' | 'lost'>('idle')
   const [preview, setPreview] = useState<PreviewState>({ status: 'starting', url: null })
   const [previewKey, setPreviewKey] = useState(0)
+  const [pane, setPane] = useState<'preview' | 'history'>('preview')
+  const [snapshots, setSnapshots] = useState<Snapshot[]>([])
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyError, setHistoryError] = useState<string | null>(null)
 
   const workingRef = useRef(false)
   const sourceRef = useRef<EventSource | null>(null)
   const previewRequestRef = useRef(0)
+  const historyRequestRef = useRef(0)
   const skipRef = useRef<{ textLength: number; toolIds: Set<string> } | null>(null)
   const sendingRef = useRef(false)
   const startedRef = useRef(false)
@@ -130,6 +143,25 @@ export function Builder({
         url: null,
         message: 'Could not reach the preview server. Try again.'
       })
+    }
+  }, [project.id])
+
+  // Load the project snapshot history. A newer request wins.
+  const loadSnapshots = useCallback(async () => {
+    const request = historyRequestRef.current + 1
+    historyRequestRef.current = request
+    setHistoryLoading(true)
+    setHistoryError(null)
+
+    try {
+      const rows = await listSnapshots(project.id)
+      if (historyRequestRef.current !== request) return
+      setSnapshots(rows)
+    } catch {
+      if (historyRequestRef.current !== request) return
+      setHistoryError('Could not load snapshot history.')
+    } finally {
+      if (historyRequestRef.current === request) setHistoryLoading(false)
     }
   }, [project.id])
 
@@ -315,6 +347,11 @@ export function Builder({
       setNotice(null)
       setWorking(false)
       setFeed([])
+      setPane('preview')
+      setSnapshots([])
+      setHistoryLoading(false)
+      setHistoryError(null)
+      historyRequestRef.current += 1
       skipRef.current = null
       closeStream()
     })
@@ -372,6 +409,20 @@ export function Builder({
     }
   }, [loadPreview])
 
+  // Snapshot history loads with the project so the tab has a current count.
+  useEffect(() => {
+    let alive = true
+
+    queueMicrotask(() => {
+      if (alive) void loadSnapshots()
+    })
+
+    return () => {
+      alive = false
+      historyRequestRef.current += 1
+    }
+  }, [loadSnapshots])
+
   useEffect(() => {
     const el = scrollRef.current
     if (!el || !stickRef.current) return
@@ -398,6 +449,11 @@ export function Builder({
     void loadPreview()
   }
 
+  function openHistory() {
+    setPane('history')
+    void loadSnapshots()
+  }
+
   const state = loading
     ? 'loading'
     : working
@@ -421,6 +477,20 @@ export function Builder({
       : state === 'working'
         ? 'animate-pulse bg-brand'
         : 'bg-muted-foreground/40'
+
+  const previewLabel =
+    preview.status === 'ready'
+      ? 'Live'
+      : preview.status === 'starting'
+        ? 'Starting'
+        : 'Offline'
+
+  const previewDot =
+    preview.status === 'ready'
+      ? 'bg-brand'
+      : preview.status === 'starting'
+        ? 'animate-pulse bg-brand'
+        : 'bg-destructive'
 
   return (
     <div className="grid h-dvh grid-rows-[minmax(0,1fr)_minmax(0,1fr)] bg-background text-foreground md:grid-cols-[420px_minmax(0,1fr)] md:grid-rows-1">
@@ -545,110 +615,150 @@ export function Builder({
 
       <main className="min-h-0 p-3 md:p-5">
         <div className="flex h-full flex-col overflow-hidden rounded-[10px] border border-border bg-card shadow-[0_24px_48px_-24px_rgb(0_0_0/0.8)]">
-          <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-4">
-            <div className="flex items-center gap-2 font-mono text-xs text-muted-foreground">
-              <span
-                className={`size-1.5 rounded-full ${
-                  preview.status === 'ready'
-                    ? 'bg-brand'
-                    : preview.status === 'starting'
-                      ? 'animate-pulse bg-brand'
-                      : 'bg-destructive'
-                }`}
-              />
-              <span>Preview</span>
-              <span className="text-muted-foreground/60">
-                {preview.status === 'ready'
-                  ? 'Live'
-                  : preview.status === 'starting'
-                    ? 'Starting'
-                    : 'Offline'}
-              </span>
-            </div>
-            <div className="flex items-center gap-1 text-muted-foreground">
+          <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-2">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={() => void loadPreview()}
-                disabled={preview.status !== 'ready'}
-                aria-label="Reload preview"
-                className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+                onClick={() => setPane('preview')}
+                aria-pressed={pane === 'preview'}
+                className={`flex h-8 items-center gap-2 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  pane === 'preview'
+                    ? 'bg-accent text-foreground'
+                    : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+                }`}
               >
-                <RotateCw className="size-4" />
+                <span className={`size-1.5 rounded-full ${previewDot}`} />
+                <span>Preview</span>
+                <span className="text-muted-foreground/60">{previewLabel}</span>
               </button>
-              {preview.status === 'ready' ? (
-                <a
-                  href={preview.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label="Open preview in a new tab"
-                  className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <ExternalLink className="size-4" />
-                </a>
+              <button
+                type="button"
+                onClick={openHistory}
+                aria-pressed={pane === 'history'}
+                className={`flex h-8 items-center gap-2 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  pane === 'history'
+                    ? 'bg-accent text-foreground'
+                    : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+                }`}
+              >
+                <History className="size-3.5" />
+                <span>History</span>
+                {snapshots.length > 0 ? (
+                  <span className="rounded-full border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                    {snapshots.length}
+                  </span>
+                ) : null}
+              </button>
+            </div>
+            <div className="flex items-center gap-1 text-muted-foreground">
+              {pane === 'preview' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void loadPreview()}
+                    disabled={preview.status !== 'ready'}
+                    aria-label="Reload preview"
+                    className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+                  >
+                    <RotateCw className="size-4" />
+                  </button>
+                  {preview.status === 'ready' ? (
+                    <a
+                      href={preview.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      aria-label="Open preview in a new tab"
+                      className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <ExternalLink className="size-4" />
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled
+                      aria-label="Open preview in a new tab"
+                      className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+                    >
+                      <ExternalLink className="size-4" />
+                    </button>
+                  )}
+                </>
               ) : (
                 <button
                   type="button"
-                  disabled
-                  aria-label="Open preview in a new tab"
+                  onClick={() => void loadSnapshots()}
+                  disabled={historyLoading}
+                  aria-label="Refresh snapshot history"
                   className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
                 >
-                  <ExternalLink className="size-4" />
+                  <RotateCw
+                    className={`size-4 ${historyLoading ? 'animate-spin' : ''}`}
+                  />
                 </button>
               )}
             </div>
           </div>
 
-          <div className="relative flex-1 bg-background">
-            {preview.status === 'ready' ? (
-              <iframe
-                key={previewKey}
-                src={preview.url}
-                title={`${project.name} preview`}
-                className="absolute inset-0 size-full border-0 bg-white"
-              />
-            ) : (
-              <>
-                <div
-                  className="absolute inset-0"
-                  style={{
-                    backgroundImage:
-                      'radial-gradient(circle, rgb(237 236 236 / 0.08) 1px, transparent 1px)',
-                    backgroundSize: '18px 18px'
-                  }}
+          {pane === 'preview' ? (
+            <div className="relative flex-1 bg-background">
+              {preview.status === 'ready' ? (
+                <iframe
+                  key={previewKey}
+                  src={preview.url}
+                  title={`${project.name} preview`}
+                  className="absolute inset-0 size-full border-0 bg-white"
                 />
-                <div className="relative grid h-full place-items-center px-6 text-center">
-                  {preview.status === 'starting' ? (
-                    <div>
-                      <LoaderCircle className="mx-auto size-5 animate-spin text-brand" />
-                      <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-brand uppercase">
-                        Starting
-                      </p>
-                      <p className="mt-2 text-sm text-muted-foreground">
-                        Bringing the preview up.
-                      </p>
-                    </div>
-                  ) : (
-                    <div>
-                      <CircleAlert className="mx-auto size-5 text-destructive" />
-                      <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-destructive uppercase">
-                        Offline
-                      </p>
-                      <p className="mt-2 max-w-[280px] text-sm leading-relaxed text-muted-foreground">
-                        {preview.message}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={retryPreview}
-                        className="mt-4 rounded-md border border-input bg-card px-3 py-1.5 text-xs font-medium transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        Try again
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
+              ) : (
+                <>
+                  <div
+                    className="absolute inset-0"
+                    style={{
+                      backgroundImage:
+                        'radial-gradient(circle, rgb(237 236 236 / 0.08) 1px, transparent 1px)',
+                      backgroundSize: '18px 18px'
+                    }}
+                  />
+                  <div className="relative grid h-full place-items-center px-6 text-center">
+                    {preview.status === 'starting' ? (
+                      <div>
+                        <LoaderCircle className="mx-auto size-5 animate-spin text-brand" />
+                        <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-brand uppercase">
+                          Starting
+                        </p>
+                        <p className="mt-2 text-sm text-muted-foreground">
+                          Bringing the preview up.
+                        </p>
+                      </div>
+                    ) : (
+                      <div>
+                        <CircleAlert className="mx-auto size-5 text-destructive" />
+                        <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-destructive uppercase">
+                          Offline
+                        </p>
+                        <p className="mt-2 max-w-[280px] text-sm leading-relaxed text-muted-foreground">
+                          {preview.message}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={retryPreview}
+                          className="mt-4 rounded-md border border-input bg-card px-3 py-1.5 text-xs font-medium transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          Try again
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <SnapshotHistory
+              snapshots={snapshots}
+              loading={historyLoading}
+              error={historyError}
+              onRetry={() => void loadSnapshots()}
+            />
+          )}
         </div>
       </main>
     </div>
@@ -745,6 +855,104 @@ function ToolIcon({ name }: { name: string }) {
   }
 }
 
+function SnapshotHistory({
+  snapshots,
+  loading,
+  error,
+  onRetry
+}: {
+  snapshots: Snapshot[]
+  loading: boolean
+  error: string | null
+  onRetry: () => void
+}) {
+  if (loading && snapshots.length === 0) {
+    return (
+      <div className="grid flex-1 place-items-center bg-background px-6 text-center">
+        <div>
+          <LoaderCircle className="mx-auto size-5 animate-spin text-brand" />
+          <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-brand uppercase">
+            Loading
+          </p>
+          <p className="mt-2 text-sm text-muted-foreground">
+            Reading the snapshot history.
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  if (error) {
+    return (
+      <div className="grid flex-1 place-items-center bg-background px-6 text-center">
+        <div>
+          <CircleAlert className="mx-auto size-5 text-destructive" />
+          <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-destructive uppercase">
+            Unavailable
+          </p>
+          <p className="mt-2 max-w-[280px] text-sm leading-relaxed text-muted-foreground">
+            {error}
+          </p>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="mt-4 rounded-md border border-input bg-card px-3 py-1.5 text-xs font-medium transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Try again
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  if (snapshots.length === 0) {
+    return (
+      <div className="grid flex-1 place-items-center bg-background px-6 text-center">
+        <div>
+          <History className="mx-auto size-5 text-muted-foreground" />
+          <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-muted-foreground uppercase">
+            No snapshots
+          </p>
+          <p className="mt-2 max-w-[280px] text-sm leading-relaxed text-muted-foreground">
+            A snapshot is saved after each successful build.
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex-1 overflow-y-auto bg-background p-3">
+      <ol className="space-y-1.5">
+        {snapshots.map((snapshot) => (
+          <li
+            key={snapshot.id}
+            className="rounded-md border border-border bg-card px-3 py-2.5"
+          >
+            <div className="flex items-center gap-2">
+              <p className="min-w-0 flex-1 truncate text-sm text-foreground">
+                {snapshot.label}
+              </p>
+              {snapshot.restoredAt ? (
+                <span className="shrink-0 rounded-full border border-brand/30 bg-brand/10 px-1.5 py-0.5 font-mono text-[10px] tracking-[0.08em] text-brand uppercase">
+                  Restored
+                </span>
+              ) : null}
+            </div>
+            <p className="mt-1 font-mono text-[11px] text-muted-foreground">
+              {formatSnapshotTime(snapshot.createdAt)}
+              <span className="px-1 text-muted-foreground/40">/</span>
+              {snapshot.fileCount} {snapshot.fileCount === 1 ? 'file' : 'files'}
+              <span className="px-1 text-muted-foreground/40">/</span>
+              {formatBytes(snapshot.sizeBytes)}
+            </p>
+          </li>
+        ))}
+      </ol>
+    </div>
+  )
+}
+
 function toolVerb(tool: ToolPart) {
   switch (tool.name) {
     case 'list_files':
@@ -780,4 +988,32 @@ function previewFailure(status: number, message?: string) {
   if (status === 401) return 'Your session ended. Sign in again to see the preview.'
   if (status === 404) return 'This project is no longer available.'
   return message || 'The preview could not start. Try again.'
+}
+
+const snapshotTime = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit'
+})
+
+function formatSnapshotTime(iso: string) {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return 'Unknown time'
+  return snapshotTime.format(date)
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+
+  const units = ['KB', 'MB', 'GB']
+  let value = bytes / 1024
+  let unit = 0
+
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+
+  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`
 }
