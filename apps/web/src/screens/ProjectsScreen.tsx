@@ -5,7 +5,7 @@ import { createProject, listProjects, type Project } from '@/lib/api'
 // given the viewport, with saved projects kept quietly below it.
 export function ProjectsScreen({
   onOpen,
-  onSignOut,
+  onSignOut
 }: {
   onOpen: (project: Project, firstPrompt?: string) => void
   onSignOut: () => void
@@ -74,7 +74,7 @@ export function ProjectsScreen({
               }}
               rows={3}
               autoFocus
-              maxLength={500}
+              maxLength={100_000}
               aria-label="Describe the app to build"
               placeholder="A habit tracker with streaks and a calm weekly view"
               className="block w-full resize-none bg-transparent px-5 pt-4 pb-2 text-base leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
