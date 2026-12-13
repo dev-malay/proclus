@@ -8,6 +8,16 @@ export const API = import.meta.env.VITE_API_URL ?? 'http://localhost:4000'
 
 export type Project = { id: string; name: string; createdAt: string; updatedAt: string }
 
+export type Snapshot = {
+  id: string
+  buildId: string | null
+  label: string
+  fileCount: number
+  sizeBytes: number
+  createdAt: string
+  restoredAt: string | null
+}
+
 // Every call carries the session cookie (the API is a separate origin)
 export const authed: RequestInit = { credentials: 'include' }
 
@@ -38,3 +48,12 @@ export async function createProject(name: string): Promise<Project | null> {
   const res = await postJSON('/projects', { name })
   return res.ok ? ((await res.json()) as Project) : null
 }
+
+// Snapshot history, newestt first.
+export async function listSnapshots(projectId: string): Promise<Snapshot[]> {
+  const res = await fetch(`${API}/projects/${projectId}/snapshots`, authed)
+  if (!res.ok) throw new Error(String(res.status))
+  return (await res.json()) as Snapshot[]
+
+}
+
