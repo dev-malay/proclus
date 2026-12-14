@@ -1,6 +1,9 @@
-import { lstat, rm, stat, symlink } from "node:fs/promises"
 import path from "node:path"
-import { workspaces, type WorkspaceManager } from "../agent/workspace"
+import {
+  workspaces,
+  linkTemplateModules,
+  type WorkspaceManager
+} from "../agent/workspace"
 import { startVitePreview } from "./vite"
 
 // Local previews are dev servers for generated apps. One server per project,
@@ -107,9 +110,9 @@ export class PreviewManager {
     const workspaceDir = await this.store.ensure(projectId)
     const templateDir = this.store.templateRoot()
 
-    await linkModules(workspaceDir, templateDir)
-
     try {
+      await linkTemplateModules(workspaceDir, templateDir)
+
       const handle = await this.create({
         projectId,
         workspaceDir,
@@ -160,52 +163,6 @@ export class PreviewManager {
     }
 
     await preview.handle.close().catch(() => {})
-  }
-}
-
-// The workspace has no packages of its own. A junction into the template's
-// install keeps React and Vite working without a second install per project.
-async function linkModules(
-  workspaceDir: string,
-  templateDir: string
-): Promise<void> {
-  const source = path.join(templateDir, "node_modules")
-  const sourceInfo = await stat(source).catch(() => null)
-
-  if (!sourceInfo?.isDirectory()) {
-    throw new PreviewError(
-      "preview dependencies are missing; install the template first"
-    )
-  }
-
-  const target = path.join(workspaceDir, "node_modules")
-  const targetInfo = await stat(target).catch(() => null)
-  if (targetInfo?.isDirectory()) return
-
-  const targetEntry = await lstat(target).catch(() => null)
-
-  if (targetEntry) {
-    if (!targetEntry.isSymbolicLink()) {
-      throw new PreviewError("the workspace node_modules entry is not a folder")
-    }
-
-    await rm(target, { recursive: true, force: true })
-  }
-
-  try {
-    await symlink(
-      source,
-      target,
-      process.platform === "win32" ? "junction" : "dir"
-    )
-  } catch (error) {
-    // Another request may have linked the same workspace in the meantime.
-    const raced = await stat(target).catch(() => null)
-    if (raced?.isDirectory()) return
-
-    throw new PreviewError("could not link the template dependencies", {
-      cause: error
-    })
   }
 }
 

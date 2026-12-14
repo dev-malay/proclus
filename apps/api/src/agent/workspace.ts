@@ -1,4 +1,13 @@
-import { copyFile, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  rename,
+  rm,
+  stat,
+  symlink
+} from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url"
 
@@ -225,6 +234,54 @@ async function copyTree(source: string, target: string): Promise<void> {
     } else if (entry.isFile()) {
       await copyFile(from, to)
     }
+  }
+}
+
+// link the template modules into the workspace
+
+export async function linkTemplateModules(
+  workspaceDir: string,
+  templateDir: string
+): Promise<void> {
+  const source = path.join(templateDir, "node_modules");
+  const sourceInfo = await stat(source).catch(() => null);
+
+  if (!sourceInfo?.isDirectory()) {
+    throw new WorkspaceError(
+      "template dependencies are missing; install the template first"
+    );
+  }
+
+  const target = path.join(workspaceDir, "node_modules");
+  const targetInfo = await stat(target).catch(() => null);
+  if (targetInfo?.isDirectory()) return;
+
+  const targetEntry = await lstat(target).catch(() => null);
+
+  if (targetEntry) {
+    if (!targetEntry.isSymbolicLink()) {
+      throw new WorkspaceError(
+        "the workspace node_modules entry is not a folder"
+      );
+    }
+
+    await rm(target, { recursive: true, force: true });
+  }
+
+  try {
+    await symlink(
+      source,
+      target,
+      process.platform === "win32" ? "junction" : "dir"
+    );
+  } catch (error) {
+    // Another request may have linked the same workspace in the meantime.
+    const raced = await stat(target).catch(() => null);
+    if (raced?.isDirectory()) return;
+
+    throw new WorkspaceError("could not link the template dependencies", {
+      cause: error
+    });
   }
 }
 

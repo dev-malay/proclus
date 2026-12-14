@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { AgentBusyError, AgentRunner } from "./agent"
+import { AgentBusyError, AgentRunner, type AgentEvent } from "./agent"
 import {
   runTrackedBuild,
   snapshotLabel,
@@ -23,6 +23,7 @@ import type {
   ProviderEvent,
   Usage
 } from "./types"
+import type { ValidationResult, WorkspaceValidator } from "./validation"
 import { WorkspaceManager } from "./workspace"
 
 const roots: string[] = []
@@ -33,7 +34,15 @@ async function setup() {
 
   const template = path.join(base, "template")
   await mkdir(path.join(template, "src"), { recursive: true })
+  await mkdir(path.join(template, "node_modules", "typescript", "bin"), {
+    recursive: true
+  })
   await writeFile(path.join(template, "package.json"), '{"name":"demo"}\n')
+  await writeFile(path.join(template, "tsconfig.json"), "{}\n")
+  await writeFile(
+    path.join(template, "node_modules", "typescript", "bin", "tsc"),
+    "process.exit(0)\n"
+  )
   await writeFile(
     path.join(template, "src", "App.tsx"),
     "export default function App() { return null }\n"
@@ -200,6 +209,39 @@ function scriptedProvider(script: Script): ProviderClient {
   }
 }
 
+const PASSING_VALIDATION: ValidationResult = {
+  ok: true,
+  errors: [],
+  output: ""
+}
+
+function failedValidation(message = "Property 'tracking' does not exist.") {
+  return {
+    ok: false,
+    errors: [
+      {
+        file: "src/App.tsx",
+        line: 8,
+        column: 12,
+        code: "TS2339",
+        message
+      }
+    ],
+    output: `src/App.tsx(8,12): error TS2339: ${message}`
+  }
+}
+
+function queuedValidator(results: ValidationResult[]) {
+  let calls = 0
+
+  const validate: WorkspaceValidator = async () => {
+    calls += 1
+    return results.shift() ?? PASSING_VALIDATION
+  }
+
+  return { validate, calls: () => calls }
+}
+
 afterAll(async () => {
   await Promise.all(
     roots.map((root) => rm(root, { recursive: true, force: true }))
@@ -320,7 +362,7 @@ describe("runTrackedBuild", () => {
       description: "A timer app with a start button.",
       features: ["Start and stop the timer", "Added a countdown timer"],
       issues: [],
-      files: ["package.json", "src/App.tsx"]
+      files: ["package.json", "src/App.tsx", "tsconfig.json"]
     })
 
     const build = store.onlyBuild()
@@ -459,7 +501,12 @@ describe("runTrackedBuild", () => {
       description: "A minimal notes app.",
       features: ["Add and delete notes"],
       issues: [],
-      files: ["package.json", "src/App.tsx", "src/index.css"]
+      files: [
+        "package.json",
+        "src/App.tsx",
+        "src/index.css",
+        "tsconfig.json"
+      ]
     })
 
     expect(await readFile(path.join(dir, "src", "App.tsx"), "utf8")).toBe(
@@ -500,6 +547,142 @@ describe("runTrackedBuild", () => {
     if (system?.role !== "system") throw new Error("expected a system turn")
     expect(system.content).toContain("existing app")
     expect(system.content).not.toContain("This is a new app")
+  })
+
+  test("repairs a failed validation with a fresh focused context", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots(() => store.onlyBuild().status)
+    const runner = new AgentRunner()
+    const validation = queuedValidator([
+      failedValidation(),
+      PASSING_VALIDATION
+    ])
+    const summary = [
+      "App: A repaired app.",
+      "Completed:",
+      "- Fixed the type error",
+      "Issues:",
+      "- None"
+    ].join("\n")
+    const script: Script = {
+      turns: [
+        [
+          {
+            type: "text",
+            delta: "App: A broken app.\nCompleted:\n- Tried\nIssues:\n- Type error"
+          },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ],
+        [
+          { type: "text", delta: summary },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ]
+      ],
+      calls: []
+    }
+    const events: AgentEvent[] = []
+
+    const result = await runTrackedBuild(projectId, "fix it", {
+      manager,
+      provider: scriptedProvider(script),
+      store,
+      runner,
+      snapshots,
+      validate: validation.validate,
+      onEvent: (event) => {
+        events.push(event)
+      },
+      mode: "edit"
+    })
+
+    expect(validation.calls()).toBe(2)
+    expect(script.calls).toHaveLength(2)
+
+    const repairCall = script.calls[1]
+    expect(repairCall?.map((message) => message.role)).toEqual([
+      "system",
+      "user"
+    ])
+
+    const repairSystem = repairCall?.[0]
+    if (repairSystem?.role !== "system") {
+      throw new Error("expected a repair system turn")
+    }
+
+    expect(repairSystem.content).toContain("## TypeScript errors")
+    expect(repairSystem.content).toContain("src/App.tsx")
+    expect(repairSystem.content).toContain("tracking")
+    expect(repairSystem.content).toContain("## Failing file contents")
+
+    const repairPrompt = repairCall?.[1]
+    if (repairPrompt?.role !== "user") {
+      throw new Error("expected a repair prompt")
+    }
+
+    expect(repairPrompt.content).toContain("failed TypeScript validation")
+
+    expect(store.onlyBuild().status).toBe("done")
+    expect(store.summaries[0]?.description).toBe("A repaired app.")
+    expect(snapshots.calls).toHaveLength(1)
+    expect(snapshots.statusAtCreate).toEqual(["done"])
+    expect(result.result.text).toBe(summary)
+    expect(events.filter((event) => event.type === "done")).toHaveLength(1)
+    expect(events.at(-1)?.type).toBe("done")
+  })
+
+  test("fails after two repair attempts without a snapshot or done event", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
+    const runner = new AgentRunner()
+    const validation = queuedValidator([
+      failedValidation(),
+      failedValidation(),
+      failedValidation()
+    ])
+    const summary = "App: Broken.\nCompleted:\n- None\nIssues:\n- Type error"
+    const script: Script = {
+      turns: [
+        [
+          { type: "text", delta: summary },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ],
+        [
+          { type: "text", delta: "Still broken." },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ],
+        [
+          { type: "text", delta: "Still broken again." },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ]
+      ],
+      calls: []
+    }
+    const events: AgentEvent[] = []
+
+    await expect(
+      runTrackedBuild(projectId, "fix it", {
+        manager,
+        provider: scriptedProvider(script),
+        store,
+        runner,
+        snapshots,
+        validate: validation.validate,
+        onEvent: (event) => {
+          events.push(event)
+        },
+        mode: "edit"
+      })
+    ).rejects.toThrow("TypeScript validation failed")
+
+    expect(validation.calls()).toBe(3)
+    expect(script.calls).toHaveLength(3)
+    expect(store.onlyBuild().status).toBe("error")
+    expect(store.onlyBuild().error).toContain("TS2339")
+    expect(store.summaries).toEqual([])
+    expect(snapshots.calls).toHaveLength(0)
+    expect(events.some((event) => event.type === "done")).toBe(false)
   })
 
   test("records token usage for the build", async () => {

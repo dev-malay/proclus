@@ -10,6 +10,9 @@ import type {
   ToolResult,
   Usage
 } from "./types";
+import {
+  formatValidationErrors,
+  type WorkspaceValidator} from "./validation";
 import { workspaces, WorkspaceManager } from "./workspace";
 
 // The loop that turns a prompt into app edits. It talks to one provider, runs
@@ -23,6 +26,14 @@ const EDIT_BUILD_STEPS = 6;
 const MAX_OUTPUT_TOKENS_PER_STEP = 6_000;
 const MAX_TOOL_RESULT_CHARS = 16_000;
 const MAX_COMPACT_RESULT_CHARS = 2_000;
+
+const MUTATION_TOOLS = new Set([
+  "write_file",
+  "write_files",
+  "edit_file",
+  "edit_files",
+  "delete_file"
+]);
 
 const SYSTEM_PROMPT = `You build web apps in a Vite + React + TypeScript workspace.
 
@@ -124,6 +135,8 @@ export type AgentRunOptions = {
   onUsage?: (usage: Usage) => void | Promise<void>;
   // Tests pass a scripted provider here. Production builds resolve the real one.
   provider?: ProviderClient;
+
+  validate?: WorkspaceValidator;
   budget?: Partial<AgentBudget>;
   // Kept for callers that only need to lower the step count.
   maxSteps?: number;
@@ -265,7 +278,7 @@ export async function runAgent(
         content: {
           text,
           reasoning: replayReasoning,
-          toolCalls,
+          toolCalls
         }
       };
       messages.push(assistantMessage);
@@ -298,6 +311,21 @@ export async function runAgent(
 
       const toolMessage: ChatMessage = { role: "tool", content: results };
       messages.push(toolMessage);
+
+
+
+      if (options.validate && mutatedWorkspace(toolCalls, results)) {
+        const validation = await options.validate(projectId, manager, {
+          signal: options.signal
+        });
+
+        if (!validation.ok) {
+          messages.push({
+            role: "user",
+            content: `the ts build failed after the last file change. Fix these errors before finishing:\n\n${formatValidationErrors(validation.errors)}`
+          });
+        }
+      }
 
       // Save the call and its results together. A half written tool turn would
       // poison the history on the next request.
@@ -391,6 +419,21 @@ function checkAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new AgentError("the build was stopped");
   }
+}
+
+function mutatedWorkspace(
+  calls: ToolCall[],
+  results: ToolResult[]
+): boolean {
+  return calls.some((call, index) => {
+    const result = results[index];
+
+    if (!result || !MUTATION_TOOLS.has(call.name)) return false;
+    if (result.ok) return true;
+
+    // A batch can write some files while another item fails.
+    return /^(wrote|replaced|deleted)\b/m.test(result.content);
+  });
 }
 
 function toolTarget(call: ToolCall): string | undefined {
