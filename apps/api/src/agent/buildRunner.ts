@@ -87,6 +87,11 @@ export async function startTrackedBuild(
     manager,
     projectContext
   )
+  // A project with earlier builds already has files, even when its summary is
+  // missing. Only a project with no history counts as new.
+  const isNewProject =
+    projectContext.summary === null &&
+    projectContext.recentPrompts.length === 0
 
   const build = await store.createBuild({ projectId, prompt })
   const userMessage: ChatMessage = { role: "user", content: prompt }
@@ -111,6 +116,7 @@ export async function startTrackedBuild(
     try {
       const result = await runner.run(projectId, prompt, {
         ...runOptions,
+        mode: runOptions.mode ?? (isNewProject ? "new" : "edit"),
         context: agentContext,
         onTurn: (messages) =>
           store.appendMessages({ buildId: build.id, projectId, messages }),

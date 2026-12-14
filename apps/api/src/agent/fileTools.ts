@@ -26,6 +26,8 @@ const MAX_READ_LINES = 1000;
 const DEFAULT_READ_LINES = 300;
 const MAX_LIST_ENTRIES = 200;
 const MAX_TOOL_RESULT_CHARS = 16_000;
+const MAX_BATCH_WRITES = 8;
+const MAX_BATCH_EDITS = 12;
 
 export const FILE_TOOLS: ToolDefinition[] = [
   {
@@ -92,6 +94,39 @@ export const FILE_TOOLS: ToolDefinition[] = [
     }
   },
   {
+    name: "write_files",
+    description:
+      "Create or overwrite several text files in one call. Use this for a new app or for several related files. Parent folders are created automatically. Provide the complete content of every file, not a diff. Prefer this over write_file when more than one file changes.",
+    parameters: {
+      type: "object",
+      properties: {
+        files: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_BATCH_WRITES,
+          description: `Files to write. At most ${MAX_BATCH_WRITES} files per call.`,
+          items: {
+            type: "object",
+            properties: {
+              path: {
+                type: "string",
+                description: "File path relative to the project root."
+              },
+              content: {
+                type: "string",
+                description: "Complete content to write to the file."
+              }
+            },
+            required: ["path", "content"],
+            additionalProperties: false
+          }
+        }
+      },
+      required: ["files"],
+      additionalProperties: false
+    }
+  },
+  {
     name: "edit_file",
     description:
       "Replace exact text in an existing project file. By default oldText must appear exactly once. Set replaceAll to true to replace every occurrence. This is safer than rewriting the whole file for a small change.",
@@ -115,7 +150,51 @@ export const FILE_TOOLS: ToolDefinition[] = [
           description:
             "Replace every occurrence instead of requiring a unique match. Defaults to false."
         }
-      },required: ["path", "oldText", "newText"], additionalProperties: false
+      },
+      required: ["path", "oldText", "newText"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "edit_files",
+    description:
+      "Apply several exact text replacements across project files in one call. Each edit must match once unless replaceAll is true. Use this for multiple small patches instead of one edit_file call per file.",
+    parameters: {
+      type: "object",
+      properties: {
+        edits: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_BATCH_EDITS,
+          description: `Edits to apply in order. At most ${MAX_BATCH_EDITS} edits per call.`,
+          items: {
+            type: "object",
+            properties: {
+              path: {
+                type: "string",
+                description: "File path relative to the project root."
+              },
+              oldText: {
+                type: "string",
+                description: "Exact text to replace. Must not be empty."
+              },
+              newText: {
+                type: "string",
+                description: "Replacement text. May be empty."
+              },
+              replaceAll: {
+                type: "boolean",
+                description:
+                  "Replace every occurrence instead of requiring a unique match. Defaults to false."
+              }
+            },
+            required: ["path", "oldText", "newText"],
+            additionalProperties: false
+          }
+        }
+      },
+      required: ["edits"],
+      additionalProperties: false
     }
   },
   {
@@ -186,8 +265,12 @@ async function executeFileTool(
         return success(call, await runReadFile(call, manager, projectId));
       case "write_file":
         return success(call, await runWriteFile(call, manager, projectId));
+      case "write_files":
+        return await runWriteFiles(call, manager, projectId);
       case "edit_file":
         return success(call, await runEditFile(call, manager, projectId));
+      case "edit_files":
+        return await runEditFiles(call, manager, projectId);
       case "delete_file":
         return success(call, await runDeleteFile(call, manager, projectId));
       default:
@@ -331,6 +414,96 @@ async function runWriteFile(
   return `wrote ${Buffer.byteLength(content, "utf8")} bytes to ${relative}`;
 }
 
+type FileWrite = {
+  path: string;
+  content: string;
+};
+
+async function runWriteFiles(
+  call: ToolCall,
+  manager: WorkspaceManager,
+  projectId: string
+): Promise<ToolResult> {
+  const files = readFileWrites(call);
+  const lines: string[] = [];
+  let failed = 0;
+
+  for (const file of files) {
+    try {
+      lines.push(
+        await runWriteFile(
+          { ...call, arguments: { path: file.path, content: file.content } },
+          manager,
+          projectId
+        )
+      );
+    } catch (error) {
+      failed += 1;
+      lines.push(`failed ${file.path}: ${errorMessage(error)}`);
+    }
+  }
+
+  return {
+    id: call.id,
+    content: lines.join("\n"),
+    ok: failed === 0
+  };
+}
+
+function readFileWrites(call: ToolCall): FileWrite[] {
+  const value = call.arguments["files"];
+
+  if (!Array.isArray(value)) {
+    throw new ToolError('"files" must be an array');
+  }
+
+  if (value.length === 0) {
+    throw new ToolError('"files" must contain at least one file');
+  }
+
+  if (value.length > MAX_BATCH_WRITES) {
+    throw new ToolError(
+      `"files" must contain at most ${MAX_BATCH_WRITES} files`
+    );
+  }
+
+  const seen = new Set<string>();
+  const files: FileWrite[] = [];
+
+  for (let index = 0; index < value.length; index += 1) {
+    const item = value[index];
+    const label = `files[${index}]`;
+
+    if (!isRecord(item)) {
+      throw new ToolError(`${label} must be an object`);
+    }
+
+    const pathValue = item["path"];
+    const content = item["content"];
+
+    if (typeof pathValue !== "string" || pathValue.trim().length === 0) {
+      throw new ToolError(`${label}.path must name a file`);
+    }
+
+    if (typeof content !== "string") {
+      throw new ToolError(`${label}.content must be a string`);
+    }
+
+    assertTextContent(content, `${label}.content`);
+
+    const key = displayPath(pathValue);
+
+    if (seen.has(key)) {
+      throw new ToolError(`"files" contains duplicate path: ${key}`);
+    }
+
+    seen.add(key);
+    files.push({ path: pathValue, content });
+  }
+
+  return files;
+}
+
 async function runEditFile(
   call: ToolCall,
   manager: WorkspaceManager,
@@ -381,6 +554,112 @@ async function runEditFile(
   await writeFile(target, updated, "utf8");
 
   return `replaced ${count} occurrence${count === 1 ? "" : "s"} in ${relative}`;
+}
+
+type FileEdit = {
+  path: string;
+  oldText: string;
+  newText: string;
+  replaceAll: boolean;
+};
+
+async function runEditFiles(
+  call: ToolCall,
+  manager: WorkspaceManager,
+  projectId: string
+): Promise<ToolResult> {
+  const edits = readFileEdits(call);
+  const lines: string[] = [];
+  let failed = 0;
+
+  for (const edit of edits) {
+    try {
+      lines.push(
+        await runEditFile(
+          {
+            ...call,
+            arguments: {
+              path: edit.path,
+              oldText: edit.oldText,
+              newText: edit.newText,
+              replaceAll: edit.replaceAll
+            }
+          },
+          manager,
+          projectId
+        )
+      );
+    } catch (error) {
+      failed += 1;
+      lines.push(`failed ${edit.path}: ${errorMessage(error)}`);
+    }
+  }
+
+  return {
+    id: call.id,
+    content: lines.join("\n"),
+    ok: failed === 0
+  };
+}
+
+function readFileEdits(call: ToolCall): FileEdit[] {
+  const value = call.arguments["edits"];
+
+  if (!Array.isArray(value)) {
+    throw new ToolError('"edits" must be an array');
+  }
+
+  if (value.length === 0) {
+    throw new ToolError('"edits" must contain at least one edit');
+  }
+
+  if (value.length > MAX_BATCH_EDITS) {
+    throw new ToolError(
+      `"edits" must contain at most ${MAX_BATCH_EDITS} edits`
+    );
+  }
+
+  const edits: FileEdit[] = [];
+
+  for (let index = 0; index < value.length; index += 1) {
+    const item = value[index];
+    const label = `edits[${index}]`;
+
+    if (!isRecord(item)) {
+      throw new ToolError(`${label} must be an object`);
+    }
+
+    const pathValue = item["path"];
+    const oldText = item["oldText"];
+    const newText = item["newText"];
+    const replaceAll = item["replaceAll"];
+
+    if (typeof pathValue !== "string" || pathValue.trim().length === 0) {
+      throw new ToolError(`${label}.path must name a file`);
+    }
+
+    if (typeof oldText !== "string" || oldText.length === 0) {
+      throw new ToolError(`${label}.oldText must not be empty`);
+    }
+
+    if (typeof newText !== "string") {
+      throw new ToolError(`${label}.newText must be a string`);
+    }
+
+    if (replaceAll !== undefined && typeof replaceAll !== "boolean") {
+      throw new ToolError(`${label}.replaceAll must be a boolean`);
+    }
+
+    assertTextContent(newText, `${label}.newText`);
+    edits.push({
+      path: pathValue,
+      oldText,
+      newText,
+      replaceAll: replaceAll === true
+    });
+  }
+
+  return edits;
 }
 
 async function runDeleteFile(
@@ -545,6 +824,10 @@ function displayPath(requested: string): string {
     .replace(/\/+$/, "");
 
   return cleaned.length > 0 ? cleaned : ".";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function stringArg(call: ToolCall, key: string): string {

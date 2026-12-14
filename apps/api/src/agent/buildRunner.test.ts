@@ -234,7 +234,8 @@ describe("runTrackedBuild", () => {
       provider,
       store,
       runner,
-      snapshots
+      snapshots,
+      mode: "edit"
     })
 
     expect(build.buildId).toBe("build_1")
@@ -374,6 +375,133 @@ describe("runTrackedBuild", () => {
     expect(firstCall?.[1]).toEqual({ role: "user", content: "add a timer" })
   })
 
+  test("plans first for a new project and writes files in one batch", async () => {
+    const { manager, projectId, dir } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
+    const runner = new AgentRunner()
+    const plan = "Plan:\n- src/App.tsx\n- src/index.css"
+    const finalText = [
+      "App: A minimal notes app.",
+      "Completed:",
+      "- Add and delete notes",
+      "Issues:",
+      "- None"
+    ].join("\n")
+    const script: Script = {
+      turns: [
+        [
+          { type: "text", delta: plan },
+          { type: "done", finishReason: "stop", reasoning: "plan" }
+        ],
+        [
+          {
+            type: "tool_call",
+            call: {
+              id: "call_1",
+              name: "write_files",
+              arguments: {
+                files: [
+                  {
+                    path: "src/App.tsx",
+                    content: "export default function App() { return <main /> }\n"
+                  },
+                  {
+                    path: "src/index.css",
+                    content: "main { min-height: 100vh; }\n"
+                  }
+                ]
+              }
+            }
+          },
+          { type: "done", finishReason: "tool_calls", reasoning: "" }
+        ],
+        [
+          { type: "text", delta: finalText },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ]
+      ],
+      calls: []
+    }
+
+    const result = await runTrackedBuild(projectId, "build a notes app", {
+      manager,
+      provider: scriptedProvider(script),
+      store,
+      runner,
+      snapshots
+    })
+
+    expect(result.result.steps).toBe(3)
+    expect(script.calls).toHaveLength(3)
+
+    const system = script.calls[0]?.[0]
+    if (system?.role !== "system") throw new Error("expected a system turn")
+    expect(system.content).toContain("new app")
+    expect(system.content).toContain("write_files")
+
+    expect(script.calls[1]?.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user"
+    ])
+    expect(script.calls[1]?.[2]).toEqual({ role: "assistant", content: plan })
+
+    expect(store.onlyBuild().messages.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "tool",
+      "assistant"
+    ])
+    expect(store.summaries).toHaveLength(1)
+    expect(store.summaries[0]).toMatchObject({
+      description: "A minimal notes app.",
+      features: ["Add and delete notes"],
+      issues: [],
+      files: ["package.json", "src/App.tsx", "src/index.css"]
+    })
+
+    expect(await readFile(path.join(dir, "src", "App.tsx"), "utf8")).toBe(
+      "export default function App() { return <main /> }\n"
+    )
+    expect(await readFile(path.join(dir, "src", "index.css"), "utf8")).toBe(
+      "main { min-height: 100vh; }\n"
+    )
+  })
+
+  test("keeps edit mode when a project has earlier builds but no summary", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
+    const runner = new AgentRunner()
+    store.context.recentPrompts = ["an earlier request"]
+    const script: Script = {
+      turns: [
+        [
+          { type: "text", delta: "App: An existing app.\nCompleted:\n- None\nIssues:\n- None" },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ]
+      ],
+      calls: []
+    }
+
+    const result = await runTrackedBuild(projectId, "make a small change", {
+      manager,
+      provider: scriptedProvider(script),
+      store,
+      runner,
+      snapshots
+    })
+
+    expect(result.result.steps).toBe(1)
+
+    const system = script.calls[0]?.[0]
+    if (system?.role !== "system") throw new Error("expected a system turn")
+    expect(system.content).toContain("existing app")
+    expect(system.content).not.toContain("This is a new app")
+  })
+
   test("records token usage for the build", async () => {
     const { manager, projectId } = await setup()
     const store = new MemoryStore()
@@ -403,7 +531,8 @@ describe("runTrackedBuild", () => {
       provider: scriptedProvider(script),
       store,
       runner,
-      snapshots
+      snapshots,
+      mode: "edit"
     })
 
     const build = store.onlyBuild()
@@ -476,7 +605,8 @@ describe("runTrackedBuild", () => {
       provider: scriptedProvider(script),
       store,
       runner,
-      snapshots
+      snapshots,
+      mode: "edit"
     })
 
     expect(snapshots.calls).toEqual([
@@ -516,7 +646,8 @@ describe("runTrackedBuild", () => {
         provider: scriptedProvider(script),
         store,
         runner,
-        snapshots
+        snapshots,
+        mode: "edit"
       })
 
       expect(result.result.text).toBe("done")
@@ -611,7 +742,8 @@ describe("runTrackedBuild", () => {
       provider,
       store,
       runner,
-      snapshots
+      snapshots,
+      mode: "edit"
     })
 
     await running
