@@ -54,6 +54,12 @@ export type OpenAICompatibleConfig = {
   // DeepSeek rejects a follow-up tool turn unless the assistant's prior
   // reasoning is echoed back. Other providers reject the unknown field.
   echoReasoning?: boolean;
+  // Providers with reasoning controls accept an effort level. Gemini uses
+  // this to keep thinking at its lowest supported setting for code edits.
+  reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high";
+  // OpenAI reasoning models reject the classic field. Other compatible
+  // endpoints still expect max_tokens.
+  maxTokensField?: "max_tokens" | "max_completion_tokens";
   // Test seam: replace the transport to assert the request without a live call.
   fetch?: typeof fetch;
 };
@@ -89,10 +95,18 @@ export class OpenAICompatibleProvider implements ProviderClient {
           this.config.echoReasoning ?? false,
         ) as ChatCompletionMessageParam[],
         ...(tools.length > 0 ? { tools: translateTools(tools) } : {}),
+        ...(options?.maxTokens !== undefined
+          ? {
+              [this.config.maxTokensField ?? "max_tokens"]: options.maxTokens
+            }
+          : {}),
+        ...(this.config.reasoningEffort
+          ? { reasoning_effort: this.config.reasoningEffort }
+          : {}),
         stream: true,
         // Ask for a usage-only final chunk. Providers that ignore this still
         // produce a valid stream, just without token counts.
-        stream_options: { include_usage: true },
+        stream_options: { include_usage: true }
       },
       { signal: options?.signal },
     );

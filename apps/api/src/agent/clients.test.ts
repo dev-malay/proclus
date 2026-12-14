@@ -231,6 +231,52 @@ describe("OpenAI-compatible provider", () => {
     ]);
   });
 
+  test("sends an output cap and a reasoning effort when configured", async () => {
+    const { calls, fetch } = sseFetch([
+      chatChunk({
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }]
+      }),
+      "data: [DONE]\n\n"
+    ]);
+
+    const provider = new OpenAICompatibleProvider({
+      baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+      apiKey: "test-key",
+      model: "test-model",
+      reasoningEffort: "minimal",
+      fetch
+    });
+
+    await collect(provider.stream(CONTEXT, [], { maxTokens: 4096 }));
+
+    expect(calls[0]?.body).toMatchObject({
+      max_tokens: 4096,
+      reasoning_effort: "minimal"
+    });
+  });
+
+  test("uses max_completion_tokens when the provider needs it", async () => {
+    const { calls, fetch } = sseFetch([
+      chatChunk({
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }]
+      }),
+      "data: [DONE]\n\n"
+    ]);
+
+    const provider = new OpenAICompatibleProvider({
+      baseURL: "https://api.openai.com/v1",
+      apiKey: "sk-test",
+      model: "gpt-test",
+      maxTokensField: "max_completion_tokens",
+      fetch
+    });
+
+    await collect(provider.stream(CONTEXT, [], { maxTokens: 2048 }));
+
+    expect(calls[0]?.body).toMatchObject({ max_completion_tokens: 2048 });
+    expect(calls[0]?.body).not.toHaveProperty("max_tokens");
+  });
+
   test("echoes reasoning only when the provider asks for it", () => {
     expect(translateChatMessages(CONTEXT, true)[2]).toHaveProperty(
       "reasoning_content",
@@ -708,6 +754,24 @@ describe("Claude provider", () => {
         input_schema: READ_TOOL.parameters,
       },
     ]);
+  });
+
+  test("accepts a lower output cap", async () => {
+    const { calls, fetch } = sseFetch([
+      claudeEvent("message_start", { message: claudeMessage() }),
+      claudeDelta("end_turn"),
+      claudeEvent("message_stop", {})
+    ]);
+
+    const provider = new ClaudeProvider({
+      apiKey: "sk-ant-test",
+      model: "claude-haiku-4-5",
+      fetch
+    });
+
+    await collect(provider.stream(CONTEXT, [], { maxTokens: 4096 }));
+
+    expect(calls[0]?.body).toMatchObject({ max_tokens: 4096 });
   });
 
   test("streams text, thinking, tool calls, usage, and replayable reasoning", async () => {

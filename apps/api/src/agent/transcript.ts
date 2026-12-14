@@ -5,7 +5,8 @@ import type {
   ChatMessage,
   FinishReason,
   ToolCall,
-  ToolResult
+  ToolResult,
+  Usage
 } from "./types"
 
 // The database is the longterm memory for a project. Each build gets a row,
@@ -23,6 +24,7 @@ export type BuildFinish = {
   status: BuildStatus
   finishReason?: FinishReason
   error?: string
+  usage?: Usage
 }
 
 export type MessageBatch = {
@@ -34,6 +36,7 @@ export type MessageBatch = {
 export type TranscriptStore = {
   createBuild(input: NewBuild): Promise<{ id: string }>
   appendMessages(input: MessageBatch): Promise<void>
+  updateUsage(buildId: string, usage: Usage): Promise<void>
   finishBuild(input: BuildFinish): Promise<void>
   loadHistory(projectId: string): Promise<ChatMessage[]>
 }
@@ -71,13 +74,28 @@ export const postgresTranscripts: TranscriptStore = {
     )
   },
 
+  async updateUsage(buildId, usage) {
+    await db
+      .update(agentBuild)
+      .set({
+        promptTokens: usage.promptTokens,
+        completionTokens: usage.completionTokens
+      }).where(eq(agentBuild.id, buildId))
+  },
+
   async finishBuild(input) {
     await db
       .update(agentBuild)
       .set({
         status: input.status,
         finishReason: input.finishReason ?? null,
-        error: input.error ?? null
+        error: input.error ?? null,
+        ...(input.usage
+          ? {
+              promptTokens: input.usage.promptTokens,
+              completionTokens: input.usage.completionTokens
+            }
+          : {})
       })
       .where(eq(agentBuild.id, input.buildId))
   },

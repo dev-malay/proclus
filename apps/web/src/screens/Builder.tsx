@@ -20,6 +20,7 @@ import {
 import {
   API,
   authed,
+  listBuilds,
   listSnapshots,
   postJSON,
   type Project,
@@ -28,9 +29,11 @@ import {
 import {
   addTool,
   appendText,
+  attachBuildUsage,
   historyToFeed,
   resumeWindow,
   setBuildError,
+  setBuildUsage,
   setToolResult,
   type BuildEvent,
   type FeedItem,
@@ -207,12 +210,15 @@ export function Builder({
           break
 
           
-        case 'done':
+        case 'done': {
+          const usage = event.usage
+          if (usage) setFeed((current) => setBuildUsage(current, usage))
           setWorking(false)
           setConnection('idle')
           closeStream()
           void loadPreview()
           break
+        }
 
         case 'build_failed':
           setFeed((current) => setBuildError(current, event.message))
@@ -367,9 +373,11 @@ export function Builder({
         if (alive) setLoadError('Could not load earlier messages.')
       }
 
+      const builds = await listBuilds(project.id)
+
       if (!alive) return
 
-      const items = historyToFeed(history)
+      const items = attachBuildUsage(historyToFeed(history), builds)
       const window = resumeWindow(history)
 
       setFeed(items)
@@ -789,6 +797,16 @@ function AssistantBlock({ item, live }: { item: FeedItem; live: boolean }) {
         )
       )}
 
+      {item.usage ? (
+        <p
+          className="font-mono text-[10px] tracking-[0.12em] text-muted-foreground uppercase"
+          title={`${item.usage.promptTokens.toLocaleString()} prompt tokens, ${item.usage.completionTokens.toLocaleString()} completion tokens`}
+        >
+          {formatTokens(item.usage.promptTokens)} input /{' '}
+          {formatTokens(item.usage.completionTokens)} output tokens
+        </p>
+      ) : null}
+
       {item.error ? (
         <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
           <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
@@ -1016,4 +1034,9 @@ function formatBytes(bytes: number) {
   }
 
   return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`
+}
+
+function formatTokens(tokens: number) {
+  if (tokens < 1000) return String(tokens)
+  return `${(tokens / 1000).toFixed(tokens >= 10_000 ? 0 : 1)}k`
 }

@@ -18,6 +18,17 @@ export type Snapshot = {
   restoredAt: string | null
 }
 
+// Token usage saved on each build row.
+export type BuildSummary = {
+  id: string
+  prompt: string
+  status: 'running' | 'done' | 'error' | 'stopped'
+  finishReason: string | null
+  promptTokens: number
+  completionTokens: number
+  createdAt: string
+}
+
 // Every call carries the session cookie (the API is a separate origin)
 export const authed: RequestInit = { credentials: 'include' }
 
@@ -47,6 +58,11 @@ export function listProjects(): Promise<Project[]> {
 export async function createProject(name: string): Promise<Project | null> {
   const res = await postJSON('/projects', { name })
   return res.ok ? ((await res.json()) as Project) : null
+}
+
+// Recent builds, oldest first, with token usage for the chat.
+export async function listBuilds(projectId: string): Promise<BuildSummary[]> {
+  return getJSON<BuildSummary[]>(`/projects/${projectId}/builds`, [])
 }
 
 // Snapshot history, newestt first.

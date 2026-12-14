@@ -6,6 +6,8 @@ import type {
   FinishReason,
   ProviderClient,
   ToolCall,
+  ToolDefinition,
+  ToolResult,
   Usage
 } from "./types";
 import { workspaces, WorkspaceManager } from "./workspace";
@@ -14,8 +16,12 @@ import { workspaces, WorkspaceManager } from "./workspace";
 // the file tools between model turns, and hands every step back through events
 // so a transport can stream it without knowing how the loop works.
 
-
-const MAX_STEPS = 30;
+const DEFAULT_MAX_INPUT_TOKENS = 50_000;
+const DEFAULT_MAX_OUTPUT_TOKENS = 12_000;
+const NEW_BUILD_STEPS = 8;
+const EDIT_BUILD_STEPS = 6;
+const MAX_OUTPUT_TOKENS_PER_STEP = 6_000;
+const MAX_TOOL_RESULT_CHARS = 16_000;
 
 const SYSTEM_PROMPT = `You build web apps in a Vite + React + TypeScript workspace.
 
@@ -60,6 +66,14 @@ export type AgentRunResult = {
   usage?: Usage;
 };
 
+// hard limits for one build. Tests can lower them, and the defaults keep a
+// single run from replaying a large history or generating without end.
+export type AgentBudget = {
+  maxInputTokens: number;
+  maxOutputTokens: number;
+  maxSteps: number;
+};
+
 export type AgentRunOptions = {
   onEvent?: (event: AgentEvent) => void;
   signal?: AbortSignal;
@@ -68,8 +82,12 @@ export type AgentRunOptions = {
   history?: ChatMessage[];
   // Runs after a complete turn is assembled, so it can be saved in one piece.
   onTurn?: (messages: ChatMessage[]) => void | Promise<void>;
+  // Reports the running total so a caller can persist usage after every step.
+  onUsage?: (usage: Usage) => void | Promise<void>;
   // Tests pass a scripted provider here. Production builds resolve the real one.
   provider?: ProviderClient;
+  budget?: Partial<AgentBudget>;
+  // Kept for callers that only need to lower the step count.
   maxSteps?: number;
 };
 
@@ -77,6 +95,13 @@ export class AgentError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "AgentError";
+  }
+}
+
+export class AgentBudgetError extends AgentError {
+  constructor(message: string) {
+    super(message);
+    this.name = "AgentBudgetError";
   }
 }
 
@@ -100,7 +125,15 @@ export async function runAgent(
   const provider =
     options.provider ??
     createProviderClient(resolveAgentConfig(process.env));
-  const maxSteps = options.maxSteps ?? MAX_STEPS;
+  const defaultSteps =
+    (options.history?.length ?? 0) > 0 ? EDIT_BUILD_STEPS : NEW_BUILD_STEPS;
+  const budget: AgentBudget = {
+    maxInputTokens:
+      options.budget?.maxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS,
+    maxOutputTokens:
+      options.budget?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+    maxSteps: options.maxSteps ?? options.budget?.maxSteps ?? defaultSteps
+  };
 
   const messages: ChatMessage[] = [
     { role: "system", content: SYSTEM_PROMPT },
@@ -114,9 +147,32 @@ export async function runAgent(
   let finishReason: FinishReason = "stop";
   let usage: Usage | undefined;
 
-  while (!finished && steps < maxSteps) {
+  while (!finished && steps < budget.maxSteps) {
     checkAborted(options.signal);
     steps += 1;
+
+    const usedInput = usage?.promptTokens ?? 0;
+    const remainingInput = budget.maxInputTokens - usedInput;
+    const estimatedInput = estimateTokens(messages, FILE_TOOLS);
+
+    if (estimatedInput > remainingInput) {
+      throw new AgentBudgetError(
+        `input token budget reached: ${usedInput + estimatedInput} estimated tokens over ${budget.maxInputTokens}`
+      )
+      // throw new AgentError("input token budget reached");
+    }
+
+    const usedOutput = usage?.completionTokens ?? 0;
+    const remainingOutput = budget.maxOutputTokens - usedOutput;
+
+    if (remainingOutput <= 0) {
+      throw new AgentBudgetError(
+        `output token budget reached: ${usedOutput} tokens over ${budget.maxOutputTokens}`
+      );
+    }
+
+
+    const maxTokens = Math.min(MAX_OUTPUT_TOKENS_PER_STEP, remainingOutput);
 
     let text = "";
     let replayReasoning = "";
@@ -125,7 +181,8 @@ export async function runAgent(
     const toolCalls: ToolCall[] = [];
 
     for await (const event of provider.stream(messages, FILE_TOOLS, {
-      signal: options.signal
+      signal: options.signal,
+      maxTokens
     })) {
       switch (event.type) {
         case "text":
@@ -155,6 +212,7 @@ export async function runAgent(
 
     finishReason = stepFinish;
     usage = mergeUsage(usage, stepUsage);
+    if (usage) await options.onUsage?.(usage);
     checkAborted(options.signal);
 
     const canRunTools = stepFinish === "tool_calls" || stepFinish === "stop";
@@ -179,7 +237,9 @@ export async function runAgent(
         });
       }
 
-      const results = await executeFileTools(toolCalls, { projectId, manager });
+      const results = truncateToolResults(
+        await executeFileTools(toolCalls, { projectId, manager })
+      );
 
       for (let index = 0; index < results.length; index += 1) {
         const result = results[index];
@@ -215,7 +275,7 @@ export async function runAgent(
   }
 
   if (!finished) {
-    const limitText = `I hit the ${maxSteps}-step limit before finishing. Send another message and I will keep going.`;
+    const limitText = `I hit the ${budget.maxSteps}-step limit before finishing. Send another message and I will keep going.`;
     const assistantMessage: ChatMessage = {
       role: "assistant",
       content: limitText
@@ -276,6 +336,57 @@ function checkAborted(signal?: AbortSignal): void {
 function toolTarget(call: ToolCall): string | undefined {
   const value = call.arguments["path"];
   return typeof value === "string" ? value : undefined;
+}
+
+
+export function estimateTokens(
+  messages: ChatMessage[],
+  tools: ToolDefinition[]
+): number {
+  let chars = JSON.stringify(tools).length;
+
+  for (const message of messages) {
+    chars += 8;
+
+    if (message.role === "tool") {
+      for (const result of message.content) {
+        chars += result.id.length + result.content.length;
+      }
+      continue;
+    }
+
+    if (message.role === "assistant") {
+      if (typeof message.content === "string") {
+        chars += message.content.length;
+      } else {
+        chars += message.content.text.length;
+        chars += message.content.reasoning.length;
+        chars += JSON.stringify(message.content.toolCalls).length;
+      }
+      continue;
+    }
+
+    chars += message.content.length;
+  }
+
+  return Math.ceil(chars / 4);
+}
+
+// One oversized tool result can erase a whole step's budget. Keep the start of
+// the result and state how much was removed.
+function truncateToolResults(results: ToolResult[]): ToolResult[] {
+  return results.map((result) => {
+    if (result.content.length <= MAX_TOOL_RESULT_CHARS) return result;
+
+    const omitted = result.content.length - MAX_TOOL_RESULT_CHARS;
+    const suffix = `\n\n[truncated: ${omitted} characters omitted]`;
+    const keep = MAX_TOOL_RESULT_CHARS - suffix.length;
+
+    return {
+      ...result,
+      content: result.content.slice(0, keep) + suffix
+    };
+  });
 }
 
 function mergeUsage(

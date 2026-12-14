@@ -20,10 +20,12 @@ import {
 // Every path goes through the workspace manager first, and every failure comes
 // back as a tool result so the model can correct itself on the next turn.
 
-const MAX_READ_BYTES = 256 * 1024;
+const MAX_READ_BYTES = 64 * 1024;
 const MAX_WRITE_BYTES = 1024 * 1024;
-const MAX_READ_LINES = 2000;
-const MAX_LIST_ENTRIES = 500;
+const MAX_READ_LINES = 1000;
+const DEFAULT_READ_LINES = 300;
+const MAX_LIST_ENTRIES = 200;
+const MAX_TOOL_RESULT_CHARS = 16_000;
 
 export const FILE_TOOLS: ToolDefinition[] = [
   {
@@ -62,7 +64,7 @@ export const FILE_TOOLS: ToolDefinition[] = [
           type: "integer",
           minimum: 1,
           maximum: MAX_READ_LINES,
-          description: `Maximum number of lines to return. Defaults to ${MAX_READ_LINES}.`
+          description: `Maximum number of lines to return. Defaults to ${DEFAULT_READ_LINES}.`
         }
       },
       required: ["path"],
@@ -153,10 +155,22 @@ export async function executeFileTools(
   const results: ToolResult[] = [];
 
   for (const call of calls) {
-    results.push(await executeFileTool(call, manager, context.projectId));
+    results.push(capResult(await executeFileTool(call, manager, context.projectId)));
   }
 
   return results;
+}
+
+function capResult(result: ToolResult): ToolResult {
+  if (result.content.length <= MAX_TOOL_RESULT_CHARS) return result;
+
+  const omitted = result.content.length - MAX_TOOL_RESULT_CHARS;
+  const suffix = `\n\n[truncated: ${omitted} characters omitted]`;
+  const keep = MAX_TOOL_RESULT_CHARS - suffix.length;
+
+  return { ...result,
+    content: result.content.slice(0, keep) + suffix
+  };
 }
 
 async function executeFileTool(
@@ -253,7 +267,7 @@ async function runReadFile(
 ): Promise<string> {
   const requested = stringArg(call, "path");
   const offset = integerArg(call, "offset") ?? 1;
-  const limit = integerArg(call, "limit") ?? MAX_READ_LINES;
+  const limit = integerArg(call, "limit") ?? DEFAULT_READ_LINES;
 
   if (offset < 1) throw new ToolError('"offset" must be at least 1');
   if (limit < 1) throw new ToolError('"limit" must be at least 1');

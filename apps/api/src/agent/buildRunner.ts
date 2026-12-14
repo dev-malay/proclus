@@ -97,13 +97,26 @@ export async function startTrackedBuild(
         ...runOptions,
         history,
         onTurn: (messages) =>
-          store.appendMessages({ buildId: build.id, projectId, messages })
+          store.appendMessages({ buildId: build.id, projectId, messages }),
+        onUsage: async (usage) => {
+          try {
+            await runOptions.onUsage?.(usage)
+          } catch (error) {
+            console.error("usage observer failed", error)
+          }
+
+          await store.updateUsage(build.id, usage).catch((error) => {
+            // Usage is bookkeeping, so a failed write must not stop the build.
+            console.error("usage update failed", error)
+          })
+        }
       })
 
       await store.finishBuild({
         buildId: build.id,
         status: "done",
-        finishReason: result.finishReason
+        finishReason: result.finishReason,
+        usage: result.usage
       })
 
       try {
