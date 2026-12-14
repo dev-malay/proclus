@@ -28,18 +28,24 @@ const SYSTEM_PROMPT = `You build web apps in a Vite + React + TypeScript workspa
 
 The app starts at index.html, loads src/main.tsx, and renders src/App.tsx. Work on that real app, not a separate demo page. All file paths are relative to the project root.
 
+The workspace starts with these template files: index.html, src/main.tsx, src/index.css, and src/App.tsx. Their current contents are in the project context when they fit the budget. Do not list or read a template file again unless it is missing from the context or marked as truncated.
+
 You can use these tools:
 - list_files to see the workspace
 - read_file to read a file
-- write_file to create or replace a file
-- edit_file to replace an exact piece of a file
+- write_file to create or replace one file
+- write_files to create or replace several files in one call
+- edit_file to replace an exact piece of one file
+- edit_files to apply several small patches in one call
 - delete_file to remove a file
 
 How to work:
-- Read a file before changing it.
+- Use the file contents in the project context before reading a file.
+- Prefer batch tools. Use write_files when more than one file changes and edit_files for several small patches. Do not make one tool call per file when one batch call can do the same work.
 - Keep the app compiling and the UI visible.
 - Write complete React and TypeScript, not placeholders.
-- Use src/index.css or inline styles. Do not add dependencies because there is no install tool.
+- Use className and src/index.css for layout and styling. Avoid large inline style objects. Small dynamic style values are fine, but use valid React CSS properties such as letterSpacing and fontStyle. Never invent properties such as tracking or italic.
+- Do not add dependencies because there is no install tool.
 - Make the layout work on a phone and on a desktop.
 - Effects run twice in development, so clean up anything they start.
 - Never hide the main content by default. Animations must sit on top of content that is already visible.
@@ -52,6 +58,22 @@ Issues:
 - one short item per line, or - None
 
 Do not paste the whole code.`;
+
+const NEW_PROJECT_RULES = `This is a new app. Work in this order:
+1. Reply with a short plan that lists the files to write. Plan at most 6 files, never more than 8. The plan step is not the final answer and should not call tools.
+2. Write those files together in one write_files call. Do not write one file per step.
+3. Then reply with the summary layout above.
+
+For a minimal app, strongly prefer src/App.tsx, src/index.css, and src/types.ts. Split into components only when the app genuinely needs it.`;
+
+const EDIT_PROJECT_RULES = `This is an existing app. Reuse the files already shown in the project context. Use edit_files for several small patches or write_files for several full files. Do not make one tool call per file when a batch call can do the same work.`;
+
+function buildSystemPrompt(mode: BuildMode, context?: string): string {
+  const rules = mode === "new" ? NEW_PROJECT_RULES : EDIT_PROJECT_RULES;
+  const base = `${SYSTEM_PROMPT}\n\n${rules}`;
+
+  return context ? `${base}\n\n${context}` : base;
+}
 
 export type AgentEvent =
   | { type: "text"; delta: string }
@@ -82,12 +104,17 @@ export type AgentBudget = {
   maxSteps: number;
 };
 
+export type BuildMode = "new" | "edit";
+
 export type AgentRunOptions = {
   onEvent?: (event: AgentEvent) => void;
   signal?: AbortSignal;
   manager?: WorkspaceManager;
   // Prior turns loaded from the transcript, oldest first.
   history?: ChatMessage[];
+  // New builds plan first and keep the file count small. Edits can reuse the
+  // existing app and usually need fewer steps.
+  mode?: BuildMode;
   // Compact project context folded into the system prompt, so it survives
   // every step and is never mistaken for the user's request.
   context?: string;
@@ -136,9 +163,8 @@ export async function runAgent(
   const provider =
     options.provider ??
     createProviderClient(resolveAgentConfig(process.env));
-  const isEdit =
-    Boolean(options.context) || (options.history?.length ?? 0) > 0;
-  const defaultSteps = isEdit ? EDIT_BUILD_STEPS : NEW_BUILD_STEPS;
+  const mode = options.mode ?? "edit";
+  const defaultSteps = mode === "new" ? NEW_BUILD_STEPS : EDIT_BUILD_STEPS;
   const budget: AgentBudget = {
     maxInputTokens:
       options.budget?.maxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS,
@@ -147,9 +173,7 @@ export async function runAgent(
     maxSteps: options.maxSteps ?? options.budget?.maxSteps ?? defaultSteps
   };
 
-  const systemPrompt = options.context
-    ? `${SYSTEM_PROMPT}\n\n${options.context}`
-    : SYSTEM_PROMPT;
+  const systemPrompt = buildSystemPrompt(mode, options.context);
 
   const messages: ChatMessage[] = [
     { role: "system", content: systemPrompt },
@@ -159,6 +183,7 @@ export async function runAgent(
 
   let steps = 0;
   let finished = false;
+  let planHandled = false;
   let finalText = "";
   let finishReason: FinishReason = "stop";
   let usage: Usage | undefined;
@@ -284,6 +309,24 @@ export async function runAgent(
       throw new AgentError("the model asked for tools but did not send any");
     }
 
+    // A new build starts with a plan. If the model returns only that plan, keep
+    // going instead of treating it as the final answer.
+    if (mode === "new" && !planHandled && steps === 1 && stepFinish === "stop") {
+      planHandled = true;
+      const plan =
+        text.trim().length > 0
+          ? text.trim()
+          : "Plan: build the app with the fewest files possible.";
+
+      messages.push({ role: "assistant", content: plan });
+      messages.push({
+        role: "user",
+        content:
+          "Implement the plan now. Use one write_files call for the planned files, then reply with the summary."
+      });
+      continue;
+    }
+
     const assistantMessage: ChatMessage = { role: "assistant", content: text };
     messages.push(assistantMessage);
     await options.onTurn?.([assistantMessage]);
@@ -352,7 +395,24 @@ function checkAborted(signal?: AbortSignal): void {
 
 function toolTarget(call: ToolCall): string | undefined {
   const value = call.arguments["path"];
-  return typeof value === "string" ? value : undefined;
+  if (typeof value === "string") return value;
+
+  const count = batchItemCount(call);
+  if (count === 0) return undefined;
+  if (call.name === "write_files") {
+    return count === 1 ? "1 file" : `${count} files`;
+  }
+  if (call.name === "edit_files") {
+    return count === 1 ? "1 edit" : `${count} edits`;
+  }
+
+  return undefined;
+}
+
+function batchItemCount(call: ToolCall): number {
+  const key = call.name === "write_files" ? "files" : "edits";
+  const value = call.arguments[key];
+  return Array.isArray(value) ? value.length : 0;
 }
 
 
@@ -481,7 +541,7 @@ function summarizeCall(
 ): string {
   const target = toolTarget(call) ?? "";
   const failure =
-    result && !result.ok ? ` failed: ${firstLine(result.content)}` : "";
+    result && !result.ok ? ` failed: ${failureLine(result.content)}` : "";
   const missing = result ? "" : " (no result)";
   const suffix = `${failure}${missing}`;
 
@@ -496,8 +556,18 @@ function summarizeCall(
       return `Wrote ${target} (${size})${suffix}`;
     }
 
+    case "write_files": {
+      const files = batchPaths(call, "files");
+      return `Wrote ${files.length} files (${batchBytes(files, call)}): ${summarizePaths(files)}${suffix}`;
+    }
+
     case "edit_file":
       return `Edited ${target}${suffix}`;
+
+    case "edit_files": {
+      const files = uniquePaths(batchPaths(call, "edits"));
+      return `Edited ${files.length} files: ${summarizePaths(files)}${suffix}`;
+    }
 
     case "delete_file":
       return `Deleted ${target}${suffix}`;
@@ -511,6 +581,52 @@ function summarizeCall(
     default:
       return `${call.name} ${target}${suffix}`.trim();
   }
+}
+
+function batchPaths(call: ToolCall, key: string): string[] {
+  const value = call.arguments[key];
+  if (!Array.isArray(value)) return [];
+
+  return value.flatMap((item) => {
+    if (typeof item !== "object" || item === null) return [];
+    const pathValue = (item as Record<string, unknown>)["path"];
+    return typeof pathValue === "string" ? [pathValue] : [];
+  });
+}
+
+function batchBytes(paths: string[], call: ToolCall): string {
+  const files = call.arguments["files"];
+  if (!Array.isArray(files)) return "0 B";
+
+  let bytes = 0;
+
+  for (const item of files) {
+    if (typeof item !== "object" || item === null) continue;
+    const content = (item as Record<string, unknown>)["content"];
+    if (typeof content === "string") {
+      bytes += Buffer.byteLength(content, "utf8");
+    }
+  }
+
+  return formatBytes(bytes);
+}
+
+function uniquePaths(paths: string[]): string[] {
+  return [...new Set(paths)];
+}
+
+function summarizePaths(paths: string[]): string {
+  if (paths.length === 0) return "(none)";
+  const shown = paths.slice(0, 3).join(", ");
+  if (paths.length <= 3) return shown;
+  return `${shown} and ${paths.length - 3} more`;
+}
+
+function failureLine(content: string): string {
+  const line = content
+    .split("\n")
+    .find((part) => /^failed\b/i.test(part.trim()));
+  return firstLine(line ?? content);
 }
 
 function formatBytes(bytes: number): string {

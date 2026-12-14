@@ -60,12 +60,14 @@ afterAll(async () => {
 });
 
 describe("file tool definitions", () => {
-  test("defines the five workspace file tools", () => {
+  test("defines the workspace file tools", () => {
     expect(FILE_TOOLS.map((tool) => tool.name)).toEqual([
       "list_files",
       "read_file",
       "write_file",
+      "write_files",
       "edit_file",
+      "edit_files",
       "delete_file"
     ]);
 
@@ -310,6 +312,114 @@ describe("write_file", () => {
   });
 });
 
+describe("write_files", () => {
+  test("writes several files in one call", async () => {
+    const { manager, projectId, dir } = await setup();
+
+    const [result] = await run(manager, projectId, [
+      call("write_files", {
+        files: [
+          {
+            path: "src/App.tsx",
+            content: "export default function App() { return <main /> }\n"
+          },
+          {
+            path: "src/types.ts",
+            content: "export type Task = { id: string };\n"
+          },
+          {
+            path: "src/styles/theme.css",
+            content: "main { display: grid; }\n"
+          }
+        ]
+      })
+    ]);
+
+    expect(result?.ok).toBe(true);
+    expect(result?.content).toContain("src/App.tsx");
+    expect(result?.content).toContain("src/types.ts");
+    expect(result?.content).toContain("src/styles/theme.css");
+    expect(await readFile(path.join(dir, "src", "App.tsx"), "utf8")).toBe(
+      "export default function App() { return <main /> }\n"
+    );
+    expect(await readFile(path.join(dir, "src", "types.ts"), "utf8")).toBe(
+      "export type Task = { id: string };\n"
+    );
+    expect(
+      await readFile(path.join(dir, "src", "styles", "theme.css"), "utf8")
+    ).toBe("main { display: grid; }\n");
+  });
+
+  test("rejects more than eight files before writing any", async () => {
+    const { manager, projectId, dir } = await setup();
+    const files = Array.from({ length: 9 }, (_, index) => ({
+      path: `many/file-${index}.txt`,
+      content: "x"
+    }));
+
+    const [result] = await run(manager, projectId, [
+      call("write_files", { files })
+    ]);
+
+    expect(result?.ok).toBe(false);
+    expect(result?.content).toContain("at most 8 files");
+    expect(await stat(path.join(dir, "many")).catch(() => null)).toBeNull();
+  });
+
+  test("validates every file before writing any", async () => {
+    const { manager, projectId, dir } = await setup();
+
+    const [result] = await run(manager, projectId, [
+      call("write_files", {
+        files: [
+          { path: "src/valid.ts", content: "export const valid = 1;\n" },
+          { path: "src/missing.ts" }
+        ]
+      })
+    ]);
+
+    expect(result?.ok).toBe(false);
+    expect(result?.content).toContain("files[1].content");
+    expect(await stat(path.join(dir, "src", "valid.ts")).catch(() => null)).toBeNull();
+  });
+
+  test("reports a failed file and writes the rest", async () => {
+    const { manager, projectId, dir } = await setup();
+
+    const [result] = await run(manager, projectId, [
+      call("write_files", {
+        files: [
+          { path: "src/good.ts", content: "export const good = 1;\n" },
+          { path: "../outside.ts", content: "bad\n" }
+        ]
+      })
+    ]);
+
+    expect(result?.ok).toBe(false);
+    expect(result?.content).toContain("src/good.ts");
+    expect(result?.content).toContain("failed ../outside.ts");
+    expect(await readFile(path.join(dir, "src", "good.ts"), "utf8")).toBe(
+      "export const good = 1;\n"
+    );
+  });
+
+  test("rejects duplicate paths in one call", async () => {
+    const { manager, projectId } = await setup();
+
+    const [result] = await run(manager, projectId, [
+      call("write_files", {
+        files: [
+          { path: "src/App.tsx", content: "one\n" },
+          { path: "./src/App.tsx", content: "two\n" }
+        ]
+      })
+    ]);
+
+    expect(result?.ok).toBe(false);
+    expect(result?.content).toContain("duplicate path");
+  });
+});
+
 describe("edit_file", () => {
   test("replaces a unique string", async () => {
     const { manager, projectId, dir } = await setup();
@@ -413,6 +523,126 @@ describe("edit_file", () => {
     expect(await readFile(path.join(dir, "dollar.txt"), "utf8")).toBe(
       "$& $&\n"
     );
+  });
+});
+
+describe("edit_files", () => {
+  test("applies several patches in one call", async () => {
+    const { manager, projectId, dir } = await setup();
+    await writeFile(
+      path.join(dir, "src", "App.tsx"),
+      "export const name = 'old';\n"
+    );
+    await writeFile(path.join(dir, "src", "types.ts"), "export type Task = {};\n");
+
+    const [result] = await run(manager, projectId, [
+      call("edit_files", {
+        edits: [
+          {
+            path: "src/App.tsx",
+            oldText: "'old'",
+            newText: "'new'"
+          },
+          {
+            path: "src/types.ts",
+            oldText: "Task = {}",
+            newText: "Task = { id: string }"
+          }
+        ]
+      })
+    ]);
+
+    expect(result?.ok).toBe(true);
+    expect(result?.content).toContain("src/App.tsx");
+    expect(result?.content).toContain("src/types.ts");
+    expect(await readFile(path.join(dir, "src", "App.tsx"), "utf8")).toBe(
+      "export const name = 'new';\n"
+    );
+    expect(await readFile(path.join(dir, "src", "types.ts"), "utf8")).toBe(
+      "export type Task = { id: string };\n"
+    );
+  });
+
+  test("applies edits to the same file in order", async () => {
+    const { manager, projectId, dir } = await setup();
+    await writeFile(path.join(dir, "order.txt"), "a b c\n");
+
+    const [result] = await run(manager, projectId, [
+      call("edit_files", {
+        edits: [
+          { path: "order.txt", oldText: "b", newText: "B" },
+          { path: "order.txt", oldText: "B", newText: "BB" }
+        ]
+      })
+    ]);
+
+    expect(result?.ok).toBe(true);
+    expect(await readFile(path.join(dir, "order.txt"), "utf8")).toBe("a BB c\n");
+  });
+
+  test("validates every edit before changing files", async () => {
+    const { manager, projectId, dir } = await setup();
+    await writeFile(path.join(dir, "src", "App.tsx"), "const value = 1;\n");
+
+    const [result] = await run(manager, projectId, [
+      call("edit_files", {
+        edits: [
+          {
+            path: "src/App.tsx",
+            oldText: "const value = 1;",
+            newText: "const value = 2;"
+          },
+          {
+            path: "src/App.tsx",
+            oldText: "",
+            newText: "x"
+          }
+        ]
+      })
+    ]);
+
+    expect(result?.ok).toBe(false);
+    expect(result?.content).toContain("edits[1].oldText");
+    expect(await readFile(path.join(dir, "src", "App.tsx"), "utf8")).toBe(
+      "const value = 1;\n"
+    );
+  });
+
+  test("reports a failed edit and applies the rest", async () => {
+    const { manager, projectId, dir } = await setup();
+    await writeFile(path.join(dir, "a.txt"), "old\n");
+    await writeFile(path.join(dir, "b.txt"), "keep\n");
+
+    const [result] = await run(manager, projectId, [
+      call("edit_files", {
+        edits: [
+          { path: "a.txt", oldText: "old", newText: "new" },
+          { path: "b.txt", oldText: "missing", newText: "new" }
+        ]
+      })
+    ]);
+
+    expect(result?.ok).toBe(false);
+    expect(result?.content).toContain("a.txt");
+    expect(result?.content).toContain("failed b.txt");
+    expect(await readFile(path.join(dir, "a.txt"), "utf8")).toBe("new\n");
+    expect(await readFile(path.join(dir, "b.txt"), "utf8")).toBe("keep\n");
+  });
+
+  test("rejects more than twelve edits", async () => {
+    const { manager, projectId } = await setup();
+    const edits = Array.from({ length: 13 }, () => ({
+      path: "src/App.tsx",
+      oldText: "x",
+      newText: "y"
+    }));
+
+    const [result] = await run(manager, projectId, [
+      call("edit_files", { edits })
+    ]);
+
+    expect(result?.ok).toBe(false);
+    expect(result?.content).toContain("at most 12 edits");
   });
 });
 

@@ -203,6 +203,84 @@ describe("runAgent", () => {
     expect(toolTurn.content[0]?.ok).toBe(true)
   })
 
+  test("plans first on a new build and continues with batch writes", async () => {
+    const { manager, projectId, dir } = await setup()
+    const plan = "Plan:\n- src/App.tsx\n- src/index.css"
+    const script = newScript([
+      [
+        { type: "text", delta: plan },
+        { type: "done", finishReason: "stop", reasoning: "plan" }
+      ],
+      [
+        {
+          type: "tool_call",
+          call: {
+            id: "call_1",
+            name: "write_files",
+            arguments: {
+              files: [
+                {
+                  path: "src/App.tsx",
+                  content: "export default function App() { return <main /> }\n"
+                },
+                {
+                  path: "src/index.css",
+                  content: "main { min-height: 100vh; }\n"
+                }
+              ]
+            }
+          }
+        },
+        { type: "done", finishReason: "tool_calls", reasoning: "" }
+      ],
+      [
+        {
+          type: "text",
+          delta: "App: A minimal app.\nCompleted:\n- Built the app\nIssues:\n- None"
+        },
+        { type: "done", finishReason: "stop", reasoning: "" }
+      ]
+    ])
+
+    const result = await runAgent(projectId, "build a minimal app", {
+      manager,
+      provider: scriptedProvider(script),
+      mode: "new"
+    })
+
+    expect(result.steps).toBe(3)
+    expect(script.calls).toHaveLength(3)
+
+    const system = script.calls[0]?.[0]
+    if (system?.role !== "system") throw new Error("expected a system turn")
+    expect(system.content).toContain("new app")
+    expect(system.content).toContain("write_files")
+    expect(system.content).toContain("src/types.ts")
+    expect(system.content).toContain("className")
+    expect(system.content).toContain("tracking")
+    expect(system.content).toContain("src/main.tsx")
+
+    const secondCall = script.calls[1]
+    expect(secondCall?.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user"
+    ])
+    expect(secondCall?.[2]).toEqual({ role: "assistant", content: plan })
+    expect(secondCall?.[3]).toMatchObject({
+      role: "user",
+      content: expect.stringContaining("Implement the plan now")
+    })
+
+    expect(await readFile(path.join(dir, "src", "App.tsx"), "utf8")).toBe(
+      "export default function App() { return <main /> }\n"
+    )
+    expect(await readFile(path.join(dir, "src", "index.css"), "utf8")).toBe(
+      "main { min-height: 100vh; }\n"
+    )
+  })
+
   test("keeps going after a failed tool call", async () => {
     const { manager, projectId } = await setup()
     const script = newScript([
