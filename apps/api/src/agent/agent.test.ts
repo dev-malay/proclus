@@ -7,6 +7,7 @@ import {
   AgentBusyError,
   AgentError,
   AgentRunner,
+  compactMessages,
   runAgent
 } from "./agent"
 import { FILE_TOOLS } from "./fileTools"
@@ -488,6 +489,121 @@ describe("runAgent", () => {
     expect(content).toContain("truncated")
   })
 
+  test("folds compact context into the system prompt", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([
+      [
+        { type: "text", delta: "ok" },
+        { type: "done", finishReason: "stop", reasoning: "" }
+      ]
+    ])
+
+    await runAgent(projectId, "add a button", {
+      manager,
+      provider: scriptedProvider(script),
+      context: "## Project summary\nA todo app with filters"
+    })
+
+    const firstCall = script.calls[0]
+    const system = firstCall?.[0]
+    if (system?.role !== "system") throw new Error("expected a system turn")
+
+    expect(system.content).toContain("A todo app with filters")
+    expect(firstCall?.[1]).toEqual({ role: "user", content: "add a button" })
+    expect(firstCall).toHaveLength(2)
+  })
+
+  test("compacts older turns when the next request is too large", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([
+      [
+        {
+          type: "tool_call",
+          call: {
+            id: "call_1",
+            name: "write_file",
+            arguments: { path: "a.txt", content: "a" }
+          }
+        },
+        {
+          type: "done",
+          finishReason: "tool_calls",
+          reasoning: "first ".repeat(1300),
+          usage: {
+            promptTokens: 1500,
+            completionTokens: 10,
+            totalTokens: 1510
+          }
+        }
+      ],
+      [
+        {
+          type: "tool_call",
+          call: {
+            id: "call_2",
+            name: "write_file",
+            arguments: { path: "b.txt", content: "b" }
+          }
+        },
+        {
+          type: "done",
+          finishReason: "tool_calls",
+          reasoning: "second ".repeat(1300),
+          usage: {
+            promptTokens: 1500,
+            completionTokens: 10,
+            totalTokens: 1510
+          }
+        }
+      ],
+      [
+        { type: "text", delta: "done" },
+        {
+          type: "done",
+          finishReason: "stop",
+          reasoning: "",
+          usage: {
+            promptTokens: 1500,
+            completionTokens: 10,
+            totalTokens: 1510
+          }
+        }
+      ]
+    ])
+
+    await runAgent(projectId, "go", {
+      manager,
+      provider: scriptedProvider(script),
+      budget: { maxInputTokens: 7000, maxOutputTokens: 1000, maxSteps: 3 }
+    })
+
+    const second = script.calls[1] ?? []
+    expect(
+      second.some(
+        (message) =>
+          message.role === "user" &&
+          message.content.includes("Earlier build activity")
+      )
+    ).toBe(false)
+
+    const third = script.calls[2] ?? []
+    const activity = third.find(
+      (message) =>
+        message.role === "user" &&
+        message.content.includes("Earlier build activity")
+    )
+    if (activity?.role !== "user") throw new Error("expected activity summary")
+
+    expect(activity.content).toContain("a.txt")
+    expect(third.filter((message) => message.role === "assistant")).toHaveLength(
+      1
+    )
+    expect(third.at(-1)).toMatchObject({
+      role: "tool",
+      content: [{ id: "call_2", content: "wrote 1 bytes to b.txt", ok: true }]
+    })
+  })
+
   test("refuses to start when already aborted", async () => {
     const { manager, projectId } = await setup()
     const script = newScript([])
@@ -525,6 +641,107 @@ describe("runAgent", () => {
         }
       })
     ).rejects.toThrow("stopped")
+  })
+})
+
+describe("compactMessages", () => {
+  const messages: ChatMessage[] = [
+    { role: "system", content: "rules" },
+    { role: "user", content: "build it" },
+    {
+      role: "assistant",
+      content: {
+        text: "",
+        reasoning: "old reasoning",
+        toolCalls: [
+          {
+            id: "call_1",
+            name: "write_file",
+            arguments: { path: "src/a.ts", content: "x" }
+          }
+        ]
+      }
+    },
+    {
+      role: "tool",
+      content: [{ id: "call_1", content: "wrote 1 bytes", ok: true }]
+    },
+    {
+      role: "assistant",
+      content: {
+        text: "",
+        reasoning: "latest reasoning",
+        toolCalls: [
+          {
+            id: "call_2",
+            name: "edit_file",
+            arguments: { path: "src/b.ts" },
+            providerData: { thought_signature: "sig" }
+          }
+        ]
+      }
+    },
+    {
+      role: "tool",
+      content: [{ id: "call_2", content: "replaced 1 occurrence", ok: true }]
+    }
+  ]
+
+  test("collapses older turns and keeps the latest tool pair", () => {
+    const compacted = compactMessages(messages, FILE_TOOLS, 1)
+
+    expect(compacted[0]).toEqual(messages[0])
+    expect(compacted[1]).toEqual(messages[1])
+
+    const activity = compacted[2]
+    if (activity?.role !== "user") throw new Error("expected activity summary")
+    expect(activity.content).toContain("Earlier build activity")
+    expect(activity.content).toContain("Wrote src/a.ts (1 B)")
+
+    expect(compacted.at(-2)).toEqual(messages[4])
+    expect(compacted.at(-1)).toEqual(messages[5])
+  })
+
+  test("keeps the messages untouched when the budget fits", () => {
+    expect(compactMessages(messages, FILE_TOOLS, 50_000)).toBe(messages)
+  })
+
+  test("shortens only older tool results when history is present", () => {
+    const long = "x".repeat(3_000)
+    const withHistory: ChatMessage[] = [
+      { role: "system", content: "rules" },
+      { role: "user", content: "build it" },
+      {
+        role: "assistant",
+        content: {
+          text: "",
+          reasoning: "",
+          toolCalls: [{ id: "old", name: "read_file", arguments: { path: "a" } }]
+        }
+      },
+      { role: "tool", content: [{ id: "old", content: long, ok: true }] },
+      { role: "user", content: "add a footer" },
+      {
+        role: "assistant",
+        content: {
+          text: "",
+          reasoning: "",
+          toolCalls: [{ id: "new", name: "read_file", arguments: { path: "b" } }]
+        }
+      },
+      { role: "tool", content: [{ id: "new", content: long, ok: true }] }
+    ]
+
+    const compacted = compactMessages(withHistory, FILE_TOOLS, 1)
+    const older = compacted.find(
+      (message) => message.role === "tool" && message.content[0]?.id === "old"
+    )
+    const latest = compacted.at(-1)
+
+    expect(older?.role === "tool" && older.content[0]?.content).toContain(
+      "[truncated]"
+    )
+    expect(latest).toEqual(withHistory.at(-1))
   })
 })
 
