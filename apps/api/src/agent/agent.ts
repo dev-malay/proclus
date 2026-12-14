@@ -22,6 +22,7 @@ const NEW_BUILD_STEPS = 8;
 const EDIT_BUILD_STEPS = 6;
 const MAX_OUTPUT_TOKENS_PER_STEP = 6_000;
 const MAX_TOOL_RESULT_CHARS = 16_000;
+const MAX_COMPACT_RESULT_CHARS = 2_000;
 
 const SYSTEM_PROMPT = `You build web apps in a Vite + React + TypeScript workspace.
 
@@ -43,7 +44,14 @@ How to work:
 - Effects run twice in development, so clean up anything they start.
 - Never hide the main content by default. Animations must sit on top of content that is already visible.
 
-When you are done, reply with a short summary of what you built. Do not paste the whole code.`;
+When you are done, reply with this exact layout:
+App: one line that describes the app
+Completed:
+- one short item per line for the app's main features, including earlier ones
+Issues:
+- one short item per line, or - None
+
+Do not paste the whole code.`;
 
 export type AgentEvent =
   | { type: "text"; delta: string }
@@ -80,6 +88,9 @@ export type AgentRunOptions = {
   manager?: WorkspaceManager;
   // Prior turns loaded from the transcript, oldest first.
   history?: ChatMessage[];
+  // Compact project context folded into the system prompt, so it survives
+  // every step and is never mistaken for the user's request.
+  context?: string;
   // Runs after a complete turn is assembled, so it can be saved in one piece.
   onTurn?: (messages: ChatMessage[]) => void | Promise<void>;
   // Reports the running total so a caller can persist usage after every step.
@@ -125,8 +136,9 @@ export async function runAgent(
   const provider =
     options.provider ??
     createProviderClient(resolveAgentConfig(process.env));
-  const defaultSteps =
-    (options.history?.length ?? 0) > 0 ? EDIT_BUILD_STEPS : NEW_BUILD_STEPS;
+  const isEdit =
+    Boolean(options.context) || (options.history?.length ?? 0) > 0;
+  const defaultSteps = isEdit ? EDIT_BUILD_STEPS : NEW_BUILD_STEPS;
   const budget: AgentBudget = {
     maxInputTokens:
       options.budget?.maxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS,
@@ -135,8 +147,12 @@ export async function runAgent(
     maxSteps: options.maxSteps ?? options.budget?.maxSteps ?? defaultSteps
   };
 
+  const systemPrompt = options.context
+    ? `${SYSTEM_PROMPT}\n\n${options.context}`
+    : SYSTEM_PROMPT;
+
   const messages: ChatMessage[] = [
-    { role: "system", content: SYSTEM_PROMPT },
+    { role: "system", content: systemPrompt },
     ...(options.history ?? []),
     { role: "user", content: prompt }
   ];
@@ -153,7 +169,8 @@ export async function runAgent(
 
     const usedInput = usage?.promptTokens ?? 0;
     const remainingInput = budget.maxInputTokens - usedInput;
-    const estimatedInput = estimateTokens(messages, FILE_TOOLS);
+    const outbound = compactMessages(messages, FILE_TOOLS, remainingInput);
+    const estimatedInput = estimateTokens(outbound, FILE_TOOLS);
 
     if (estimatedInput > remainingInput) {
       throw new AgentBudgetError(
@@ -180,7 +197,7 @@ export async function runAgent(
     let stepUsage: Usage | undefined;
     const toolCalls: ToolCall[] = [];
 
-    for await (const event of provider.stream(messages, FILE_TOOLS, {
+    for await (const event of provider.stream(outbound, FILE_TOOLS, {
       signal: options.signal,
       maxTokens
     })) {
@@ -370,6 +387,174 @@ export function estimateTokens(
   }
 
   return Math.ceil(chars / 4);
+}
+
+// Older turns are replaced with a one-line activity log when the next request
+// would be too large. The latest assistant tool turn stays intact because
+// providers require its calls and results to be replayed together.
+export function compactMessages(
+  messages: ChatMessage[],
+  tools: ToolDefinition[],
+  maxTokens: number
+): ChatMessage[] {
+  if (estimateTokens(messages, tools) <= maxTokens) return messages;
+
+  const firstAssistant = messages.findIndex(
+    (message) => message.role === "assistant"
+  );
+  if (firstAssistant === -1) return messages;
+
+  const lastToolTurn = findLastToolTurn(messages);
+  const cutEnd = lastToolTurn === -1 ? messages.length : lastToolTurn;
+  const promptEnd = findLastUser(messages, cutEnd);
+  const cutStart = promptEnd === -1 ? firstAssistant : promptEnd + 1;
+
+  if (cutStart >= cutEnd) return trimToolResults(messages);
+
+  const activity = collectActivity(messages.slice(cutStart, cutEnd));
+  const compacted: ChatMessage[] = [
+    ...messages.slice(0, cutStart),
+    ...(activity.length > 0
+      ? [
+          {
+            role: "user" as const,
+            content: `Earlier build activity (already completed):\n${activity}`
+          }
+        ]
+      : []),
+    ...messages.slice(cutEnd)
+  ];
+
+  if (estimateTokens(compacted, tools) <= maxTokens) return compacted;
+
+  return trimToolResults(compacted);
+}
+
+function findLastToolTurn(messages: ChatMessage[]): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+
+    if (
+      message?.role === "assistant" &&
+      typeof message.content !== "string" &&
+      message.content.toolCalls.length > 0
+    ) {
+      return index;
+    }
+  }
+
+  return -1;
+}
+
+function findLastUser(messages: ChatMessage[], before: number): number {
+  for (let index = before - 1; index >= 0; index -= 1) {
+    if (messages[index]?.role === "user") return index;
+  }
+
+  return -1;
+}
+
+function collectActivity(messages: ChatMessage[]): string {
+  const lines: string[] = [];
+
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message?.role !== "assistant") continue;
+    if (typeof message.content === "string") continue;
+    if (message.content.toolCalls.length === 0) continue;
+
+    const next = messages[index + 1];
+    const results = next?.role === "tool" ? next.content : [];
+
+    for (const call of message.content.toolCalls) {
+      const result = results.find((item) => item.id === call.id);
+      lines.push(`- ${summarizeCall(call, result)}`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+function summarizeCall(
+  call: ToolCall,
+  result: ToolResult | undefined
+): string {
+  const target = toolTarget(call) ?? "";
+  const failure =
+    result && !result.ok ? ` failed: ${firstLine(result.content)}` : "";
+  const missing = result ? "" : " (no result)";
+  const suffix = `${failure}${missing}`;
+
+  switch (call.name) {
+    case "write_file": {
+      const content = call.arguments["content"];
+      const size =
+        typeof content === "string"
+          ? formatBytes(Buffer.byteLength(content, "utf8"))
+          : "unknown size";
+
+      return `Wrote ${target} (${size})${suffix}`;
+    }
+
+    case "edit_file":
+      return `Edited ${target}${suffix}`;
+
+    case "delete_file":
+      return `Deleted ${target}${suffix}`;
+
+    case "read_file":
+      return `Read ${target}${suffix}`;
+
+    case "list_files":
+      return `Listed ${target || "."}${suffix}`;
+
+    default:
+      return `${call.name} ${target}${suffix}`.trim();
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function trimToolResults(messages: ChatMessage[]): ChatMessage[] {
+  const latestTool = findLastTool(messages);
+
+  return messages.map((message, index) => {
+    if (message.role !== "tool") return message;
+    // The next step needs the exact latest output, so only older results are
+    // shortened.
+    if (index === latestTool) return message;
+
+    return {
+      ...message,
+      content: message.content.map((result) =>
+        result.content.length > MAX_COMPACT_RESULT_CHARS
+          ? {
+              ...result,
+              content: `${result.content.slice(0, MAX_COMPACT_RESULT_CHARS)}\n[truncated]`
+            }
+          : result
+      )
+    };
+  });
+}
+
+function findLastTool(messages: ChatMessage[]): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index]?.role === "tool") return index;
+  }
+
+  return -1;
+}
+
+function firstLine(text: string): string {
+  const line =
+    text.split("\n").find((part) => part.trim().length > 0) ?? "failed";
+  const clean = line.trim();
+  return clean.length > 160 ? `${clean.slice(0, 157)}...` : clean;
 }
 
 // One oversized tool result can erase a whole step's budget. Keep the start of

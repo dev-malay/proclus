@@ -8,10 +8,12 @@ import {
   snapshotLabel,
   startTrackedBuild
 } from "./buildRunner"
+import type { ProjectSummary } from "./summary"
 import type {
   BuildFinish,
   BuildStatus,
   MessageBatch,
+  ProjectContext,
   TranscriptStore
 } from "./transcript"
 import type {
@@ -66,12 +68,31 @@ class MemoryStore implements TranscriptStore {
   usageUpdates: Array<{ buildId: string; usage: Usage }> = []
   history: ChatMessage[] = []
   historyLoads = 0
+  context: ProjectContext = {
+    summary: null,
+    recentPrompts: [],
+    latestError: null
+  }
+  contextLoads = 0
+  summaries: ProjectSummary[] = []
   failNextAppend = false
   private nextId = 1
 
   async loadHistory(_projectId: string): Promise<ChatMessage[]> {
     this.historyLoads += 1
     return this.history
+  }
+
+  async loadProjectContext(_projectId: string): Promise<ProjectContext> {
+    this.contextLoads += 1
+    return this.context
+  }
+
+  async saveProjectSummary(
+    _projectId: string,
+    summary: ProjectSummary
+  ): Promise<void> {
+    this.summaries.push(summary)
   }
 
   async createBuild(input: { projectId: string; prompt: string }) {
@@ -230,14 +251,27 @@ describe("runTrackedBuild", () => {
     expect(store.onlyBuild().status).toBe("done")
   })
 
-  test("loads history, saves each turn, and marks the build done", async () => {
+  test("loads compact context, saves each turn, and marks the build done", async () => {
     const { manager, projectId, dir } = await setup()
     const store = new MemoryStore()
     const snapshots = new MemorySnapshots()
-    store.history = [
-      { role: "user", content: "old prompt" },
-      { role: "assistant", content: "old answer" }
-    ]
+    store.context = {
+      summary: {
+        description: "A timer app with a start button",
+        features: ["Start and stop the timer"],
+        issues: ["No pause button"],
+        files: ["src/App.tsx"]
+      },
+      recentPrompts: ["build a timer"],
+      latestError: "the old provider failed"
+    }
+    const finalText = [
+      "App: A timer app with a start button.",
+      "Completed:",
+      "- Added a countdown timer",
+      "Issues:",
+      "- None"
+    ].join("\n")
     const script: Script = {
       turns: [
         [
@@ -260,7 +294,7 @@ describe("runTrackedBuild", () => {
           }
         ],
         [
-          { type: "text", delta: "all set" },
+          { type: "text", delta: finalText },
           { type: "done", finishReason: "stop", reasoning: "" }
         ]
       ],
@@ -277,8 +311,16 @@ describe("runTrackedBuild", () => {
     })
 
     expect(result.buildId).toBe("build_1")
-    expect(result.result.text).toBe("all set")
-    expect(store.historyLoads).toBe(1)
+    expect(result.result.text).toBe(finalText)
+    expect(store.historyLoads).toBe(0)
+    expect(store.contextLoads).toBe(1)
+    expect(store.summaries).toHaveLength(1)
+    expect(store.summaries[0]).toMatchObject({
+      description: "A timer app with a start button.",
+      features: ["Start and stop the timer", "Added a countdown timer"],
+      issues: [],
+      files: ["package.json", "src/App.tsx"]
+    })
 
     const build = store.onlyBuild()
     expect(build.prompt).toBe("add a timer")
@@ -317,16 +359,19 @@ describe("runTrackedBuild", () => {
     const firstCall = script.calls[0]
     expect(firstCall?.map((message) => message.role)).toEqual([
       "system",
-      "user",
-      "assistant",
       "user"
     ])
-    expect(firstCall?.[1]).toEqual({ role: "user", content: "old prompt" })
-    expect(firstCall?.[2]).toEqual({
-      role: "assistant",
-      content: "old answer"
-    })
-    expect(firstCall?.[3]).toEqual({ role: "user", content: "add a timer" })
+
+    const system = firstCall?.[0]
+    if (system?.role !== "system") throw new Error("expected a system turn")
+    expect(system.content).toContain("A timer app with a start button")
+    expect(system.content).toContain("Start and stop the timer")
+    expect(system.content).toContain("No pause button")
+    expect(system.content).toContain("build a timer")
+    expect(system.content).toContain("the old provider failed")
+    expect(system.content).toContain("src/App.tsx")
+
+    expect(firstCall?.[1]).toEqual({ role: "user", content: "add a timer" })
   })
 
   test("records token usage for the build", async () => {
@@ -374,6 +419,41 @@ describe("runTrackedBuild", () => {
         }
       }
     ])
+  })
+
+  test("does not save a summary when the build hits the step limit", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
+    const runner = new AgentRunner()
+    const script: Script = {
+      turns: [
+        [
+          {
+            type: "tool_call",
+            call: {
+              id: "call_1",
+              name: "write_file",
+              arguments: { path: "note.txt", content: "x" }
+            }
+          },
+          { type: "done", finishReason: "tool_calls", reasoning: "" }
+        ]
+      ],
+      calls: []
+    }
+
+    const result = await runTrackedBuild(projectId, "go", {
+      manager,
+      provider: scriptedProvider(script),
+      store,
+      runner,
+      snapshots,
+      maxSteps: 1
+    })
+
+    expect(result.result.finishReason).toBe("length")
+    expect(store.summaries).toEqual([])
   })
 
   test("creates one snapshot after a successful build", async () => {
@@ -475,6 +555,7 @@ describe("runTrackedBuild", () => {
     expect(build.error).toBe("provider down")
     expect(build.messages).toHaveLength(1)
     expect(build.messages[0]).toEqual({ role: "user", content: "go" })
+    expect(store.summaries).toEqual([])
     expect(snapshots.calls).toHaveLength(0)
   })
 

@@ -1,5 +1,6 @@
-import { asc, eq } from "drizzle-orm"
-import { agentBuild, agentMessage, db } from "@repo/db"
+import { asc, desc, eq } from "drizzle-orm"
+import { agentBuild, agentMessage, db, project } from "@repo/db"
+import type { ProjectSummary } from "./summary"
 import type {
   AssistantContent,
   ChatMessage,
@@ -33,12 +34,26 @@ export type MessageBatch = {
   messages: ChatMessage[]
 }
 
+// The compact picture the agent gets at the start of a build. Stored messages
+// stay in the database for the chat UI, but they are no longer replayed to the
+// model.
+export type ProjectContext = {
+  summary: ProjectSummary | null
+  recentPrompts: string[]
+  latestError: string | null
+}
+
 export type TranscriptStore = {
   createBuild(input: NewBuild): Promise<{ id: string }>
   appendMessages(input: MessageBatch): Promise<void>
   updateUsage(buildId: string, usage: Usage): Promise<void>
   finishBuild(input: BuildFinish): Promise<void>
   loadHistory(projectId: string): Promise<ChatMessage[]>
+  loadProjectContext(projectId: string): Promise<ProjectContext>
+  saveProjectSummary(
+    projectId: string,
+    summary: ProjectSummary
+  ): Promise<void>
 }
 
 export class TranscriptError extends Error {
@@ -47,6 +62,10 @@ export class TranscriptError extends Error {
     this.name = "TranscriptError"
   }
 }
+
+// Older requests are already reflected in the project summary. Five keeps the
+// recent direction without replaying an old conversation.
+const RECENT_PROMPT_LIMIT = 5
 
 // The real store. Keeping it behind an interface lets tests run the build
 // wrapper without a database and keeps SQL out of the agent loop.
@@ -111,6 +130,44 @@ export const postgresTranscripts: TranscriptStore = {
       .orderBy(asc(agentMessage.seq))
 
     return rows.map((row) => toChatMessage(row.role, row.content))
+  },
+
+  async loadProjectContext(projectId) {
+    const [row] = await db
+      .select({ summary: project.summary })
+      .from(project)
+      .where(eq(project.id, projectId))
+
+    if (!row) throw new TranscriptError("project not found")
+
+    const builds = await db
+      .select({
+        prompt: agentBuild.prompt,
+        status: agentBuild.status,
+        error: agentBuild.error
+      })
+      .from(agentBuild)
+      .where(eq(agentBuild.projectId, projectId))
+      .orderBy(desc(agentBuild.createdAt))
+      .limit(RECENT_PROMPT_LIMIT)
+
+    // A build that is still running has no outcome yet, so the latest error
+    // comes from the newest finished build.
+    const latest = builds.find((build) => build.status !== "running")
+
+    return {
+      summary: row.summary,
+      recentPrompts: builds.map((build) => build.prompt).reverse(),
+      latestError:
+        latest?.status === "error" ? (latest.error ?? null) : null
+    }
+  },
+
+  async saveProjectSummary(projectId, summary) {
+    await db
+      .update(project)
+      .set({ summary })
+      .where(eq(project.id, projectId))
   }
 }
 
@@ -142,8 +199,7 @@ function parseAssistant(value: unknown): string | AssistantContent {
   if (typeof value["reasoning"] !== "string") {
     throw invalid("assistant", "assistant")
   }
-  if (!Array.isArray(value["toolCalls"])) 
-    {
+  if (!Array.isArray(value["toolCalls"])) {
     throw invalid("assistant", "assistant")
   }
 
@@ -181,7 +237,6 @@ function parseToolResults(value: unknown): ToolResult[] {
     if (typeof item["id"] !== "string") throw invalid("tool", "tool")
     if (typeof item["content"] !== "string") throw invalid("tool", "tool")
     if (typeof item["ok"] !== "boolean") throw invalid("tool", "tool")
-
 
     return { id: item["id"], content: item["content"], ok: item["ok"] }
   })

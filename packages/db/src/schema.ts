@@ -76,10 +76,20 @@ export const verification = pgTable(
 );
 
 
+// The structured project summary saved after a successful build. The agent
+// reads it instead of replaying every stored message.
+export type ProjectSummaryData = {
+  description: string;
+  features: string[];
+  issues: string[];
+  files: string[];
+};
+
 export const project = pgTable("project", {
   id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
   userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
   name: text("name").notNull(),
+  summary: jsonb("summary").$type<ProjectSummaryData>(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });

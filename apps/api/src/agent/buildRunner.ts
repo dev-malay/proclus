@@ -5,12 +5,15 @@ import {
   type AgentRunOptions,
   type AgentRunResult
 } from "./agent"
+import { listWorkspaceFiles, loadAgentContext } from "./context"
+import { mergeSummaries, parseProjectSummary } from "./summary"
 import {
   postgresTranscripts,
   type BuildStatus,
   type TranscriptStore
 } from "./transcript"
 import type { ChatMessage } from "./types"
+import { workspaces } from "./workspace"
 import { snapshotManager } from "../snapshots/manager"
 
 // Wraps a normal agent run with a build row and a saved transcript. The loop
@@ -33,13 +36,17 @@ export type SnapshotWriter = {
   ): Promise<unknown>
 }
 
-export type TrackedBuildOptions = Omit<AgentRunOptions, "history" | "onTurn"> & {
+export type TrackedBuildOptions = Omit<
+  AgentRunOptions,
+  "history" | "onTurn" | "context"
+> & {
   runner?: AgentRunner
   store?: TranscriptStore
   snapshots?: SnapshotWriter
 }
 
 const SNAPSHOT_LABEL_MAX = 120
+const SUMMARY_FILES_MAX = 100
 
 export async function runTrackedBuild(
   projectId: string,
@@ -64,6 +71,7 @@ export async function startTrackedBuild(
     snapshots = snapshotManager,
     ...runOptions
   } = options
+  const manager = runOptions.manager ?? workspaces
 
   // Check before touching the database, otherwise a duplicate request leaves
   // behind a build row that never had a chance to run.
@@ -71,7 +79,15 @@ export async function startTrackedBuild(
     throw new AgentBusyError(projectId)
   }
 
-  const history = await store.loadHistory(projectId)
+  // The model gets a compact picture instead of every stored message. Failed
+  // builds contribute only their error, never their full transcript.
+  const projectContext = await store.loadProjectContext(projectId)
+  const agentContext = await loadAgentContext(
+    projectId,
+    manager,
+    projectContext
+  )
+
   const build = await store.createBuild({ projectId, prompt })
   const userMessage: ChatMessage = { role: "user", content: prompt }
 
@@ -95,7 +111,7 @@ export async function startTrackedBuild(
     try {
       const result = await runner.run(projectId, prompt, {
         ...runOptions,
-        history,
+        context: agentContext,
         onTurn: (messages) =>
           store.appendMessages({ buildId: build.id, projectId, messages }),
         onUsage: async (usage) => {
@@ -118,6 +134,23 @@ export async function startTrackedBuild(
         finishReason: result.finishReason,
         usage: result.usage
       })
+
+      if (result.finishReason === "stop" && result.text.trim().length > 0) {
+        const parsed = parseProjectSummary(result.text)
+        const files = await listWorkspaceFiles(projectId, manager).catch(
+          () => []
+        )
+        parsed.files = files.slice(0, SUMMARY_FILES_MAX)
+        const summary = mergeSummaries(projectContext.summary, parsed)
+
+        await store
+          .saveProjectSummary(projectId, summary)
+          .catch((error) => {
+            // The next build benefits from the summary, but this one is
+            // already complete.
+            console.error("project summary save failed", error)
+          })
+      }
 
       try {
         await snapshots.create(projectId, {
