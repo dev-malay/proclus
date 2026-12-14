@@ -1,6 +1,8 @@
 import {
   agentRunner,
   AgentBusyError,
+  AgentError,
+  type AgentEvent,
   type AgentRunner,
   type AgentRunOptions,
   type AgentRunResult
@@ -12,7 +14,12 @@ import {
   type BuildStatus,
   type TranscriptStore
 } from "./transcript"
-import type { ChatMessage } from "./types"
+import type { ChatMessage, Usage } from "./types"
+import {
+  buildRepairContext,
+  formatValidationErrors,
+  validateWorkspace
+} from "./validation"
 import { workspaces } from "./workspace"
 import { snapshotManager } from "../snapshots/manager"
 
@@ -47,6 +54,17 @@ export type TrackedBuildOptions = Omit<
 
 const SNAPSHOT_LABEL_MAX = 120
 const SUMMARY_FILES_MAX = 100
+const MAX_REPAIR_ATTEMPTS = 2
+const REPAIR_MAX_STEPS = 4
+
+const activeBuilds = new Set<string>()
+
+const REPAIR_PROMPT = `The app failed TypeScript validation. Fix the reported errors in the existing app.
+
+- Change only the files named by the errors unless one small shared fix is clearly required.
+- Keep the current features and layout.
+- Use write_files for full file rewrites or edit_files for small patches.
+- Reply with the summary layout when the app compiles.`
 
 export async function runTrackedBuild(
   projectId: string,
@@ -69,13 +87,16 @@ export async function startTrackedBuild(
     runner = agentRunner,
     store = postgresTranscripts,
     snapshots = snapshotManager,
+    validate = validateWorkspace,
+    onEvent,
+    onUsage,
     ...runOptions
   } = options
   const manager = runOptions.manager ?? workspaces
 
   // Check before touching the database, otherwise a duplicate request leaves
   // behind a build row that never had a chance to run.
-  if (runner.isRunning(projectId)) {
+  if (runner.isRunning(projectId) || activeBuilds.has(projectId)) {
     throw new AgentBusyError(projectId)
   }
 
@@ -112,37 +133,109 @@ export async function startTrackedBuild(
     throw error
   }
 
+  activeBuilds.add(projectId)
+
   const completion = (async () => {
     try {
+      const saveTurn = (messages: ChatMessage[]) =>
+        store.appendMessages({ buildId: build.id, projectId, messages })
+
+      const reportUsage = async (usage: Usage) => {
+        try {
+          await onUsage?.(usage)
+        } catch (error) {
+          console.error("usage observer failed", error)
+        }
+
+        await store.updateUsage(build.id, usage).catch((error) => {
+          // Usage is bookkeeping, so a failed write must not stop the build.
+          console.error("usage update failed", error)
+        })
+      }
+
+      // The final done event waits until validation, repair, and the snapshot
+      // are complete. Text and tool events still stream during repair.
+      const forwardEvent = (event: AgentEvent) => {
+        if (event.type === "done") return
+        onEvent?.(event)
+      }
+
       const result = await runner.run(projectId, prompt, {
         ...runOptions,
         mode: runOptions.mode ?? (isNewProject ? "new" : "edit"),
         context: agentContext,
-        onTurn: (messages) =>
-          store.appendMessages({ buildId: build.id, projectId, messages }),
-        onUsage: async (usage) => {
-          try {
-            await runOptions.onUsage?.(usage)
-          } catch (error) {
-            console.error("usage observer failed", error)
-          }
-
-          await store.updateUsage(build.id, usage).catch((error) => {
-            // Usage is bookkeeping, so a failed write must not stop the build.
-            console.error("usage update failed", error)
-          })
-        }
+        validate,
+        onEvent: forwardEvent,
+        onTurn: saveTurn,
+        onUsage: reportUsage
       })
+
+      let finalText = result.text
+      let finishReason = result.finishReason
+      let steps = result.steps
+      let usage = result.usage
+      let validation = await validate(projectId, manager, {
+        signal: runOptions.signal
+      })
+
+      // A failed build gets a fresh context with the errors, the file tree,
+      // and only the failing files. Earlier turns are not replayed.
+      for (
+        let attempt = 0;
+        !validation.ok && attempt < MAX_REPAIR_ATTEMPTS;
+        attempt += 1
+      ) {
+        const baseUsage = usage
+        const repairContext = await buildRepairContext(
+          projectId,
+          manager,
+          validation.errors
+        )
+        const repair = await runner.run(projectId, REPAIR_PROMPT, {
+          ...runOptions,
+          mode: "edit",
+          context: repairContext,
+          maxSteps: Math.min(
+            runOptions.maxSteps ?? REPAIR_MAX_STEPS,
+            REPAIR_MAX_STEPS
+          ),
+          validate,
+          onEvent: forwardEvent,
+          onTurn: saveTurn,
+          onUsage: async (current) => {
+            const combined = addUsage(baseUsage, current)
+            if (combined) await reportUsage(combined)
+          }
+        })
+
+        steps += repair.steps
+        usage = addUsage(baseUsage, repair.usage)
+        finishReason = repair.finishReason
+
+        if (hasSummaryLayout(repair.text)) {
+          finalText = repair.text
+        }
+
+        validation = await validate(projectId, manager, {
+          signal: runOptions.signal
+        })
+      }
+
+      if (!validation.ok) {
+        throw new AgentError(
+          `TypeScript validation failed:\n${formatValidationErrors(validation.errors)}`
+        )
+      }
 
       await store.finishBuild({
         buildId: build.id,
         status: "done",
-        finishReason: result.finishReason,
-        usage: result.usage
+        finishReason,
+        usage
       })
 
-      if (result.finishReason === "stop" && result.text.trim().length > 0) {
-        const parsed = parseProjectSummary(result.text)
+      if (finishReason === "stop" && finalText.trim().length > 0) {
+        const parsed = parseProjectSummary(finalText)
         const files = await listWorkspaceFiles(projectId, manager).catch(
           () => []
         )
@@ -168,7 +261,21 @@ export async function startTrackedBuild(
         console.error("snapshot creation failed", error)
       }
 
-      return result
+      onEvent?.({
+        type: "done",
+        text: finalText,
+        finishReason,
+        steps,
+        usage
+      })
+
+      return {
+        ...result,
+        text: finalText,
+        finishReason,
+        steps,
+        usage
+      }
     } catch (error) {
       // The original failure matters more than a cleanup failure.
       await store
@@ -180,6 +287,8 @@ export async function startTrackedBuild(
         .catch(() => {})
 
       throw error
+    } finally {
+      activeBuilds.delete(projectId)
     }
   })()
 
@@ -200,3 +309,42 @@ export function snapshotLabel(prompt: string): string {
   if (text.length <= SNAPSHOT_LABEL_MAX) return text
   return `${text.slice(0, SNAPSHOT_LABEL_MAX - 3)}...`
 }
+
+function hasSummaryLayout(text: string): boolean {
+  return /^\s*(?:App\s*:|Completed\s*:)/im.test(text)
+}
+
+function addUsage(
+  first: Usage | undefined,
+  second: Usage | undefined
+): Usage | undefined {
+  if (!second) return first
+  if (!first) return second
+
+  return {
+    promptTokens: first.promptTokens + second.promptTokens,
+    completionTokens: first.completionTokens + second.completionTokens,
+    totalTokens: first.totalTokens + second.totalTokens,
+    cacheHitTokens: sumOptional(first.cacheHitTokens, second.cacheHitTokens),
+    cacheMissTokens: sumOptional(
+      first.cacheMissTokens,second.cacheMissTokens
+      
+    )
+  }
+}
+
+function sumOptional(
+  first: number | undefined,
+  second: number | undefined
+): number | undefined {
+  if (first === undefined) return second
+  if (second === undefined) return first
+  return first + second
+}
+
+
+
+
+
+
+

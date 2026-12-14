@@ -19,6 +19,7 @@ import type {
   ToolDefinition,
   Usage
 } from "./types"
+import type { WorkspaceValidator } from "./validation"
 import { WorkspaceManager } from "./workspace"
 
 const roots: string[] = []
@@ -279,6 +280,76 @@ describe("runAgent", () => {
     expect(await readFile(path.join(dir, "src", "index.css"), "utf8")).toBe(
       "main { min-height: 100vh; }\n"
     )
+  })
+
+  test("validates after a write batch and feeds errors back", async () => {
+    const { manager, projectId } = await setup()
+    const summary = "App: A small app.\nCompleted:\n- Wrote a file\nIssues:\n- None"
+    const script = newScript([
+      [
+        {
+          type: "tool_call",
+          call: {
+            id: "call_1",
+            name: "write_file",
+            arguments: {
+              path: "src/App.tsx",
+              content:
+                "export default function App() { return <main style={{ tracking: 1 }} /> }\n"
+            }
+          }
+        },
+        { type: "done", finishReason: "tool_calls", reasoning: "" }
+      ],
+      [
+        { type: "text", delta: summary },
+        { type: "done", finishReason: "stop", reasoning: "" }
+      ]
+    ])
+    let calls = 0
+    const validate: WorkspaceValidator = async () => {
+      calls += 1
+      return {
+        ok: false,
+        errors: [
+          {
+            file: "src/App.tsx",
+            line: 1,
+            column: 42,
+            code: "TS2339",
+            message: "Property 'tracking' does not exist."
+          }
+        ],
+        output: "src/App.tsx(1,42): error TS2339"
+      }
+    }
+
+    const result = await runAgent(projectId, "build it", {
+      manager,
+      provider: scriptedProvider(script),
+      validate
+    })
+
+    expect(calls).toBe(1)
+    expect(result.text).toBe(summary)
+
+    const secondCall = script.calls[1]
+    expect(secondCall?.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "tool",
+      "user"
+    ])
+
+    const correction = secondCall?.[4]
+    if (correction?.role !== "user") {
+      throw new Error("expected a validation message")
+    }
+
+    expect(correction.content).toContain("TypeScript build failed")
+    expect(correction.content).toContain("TS2339")
+    expect(correction.content).toContain("tracking")
   })
 
   test("keeps going after a failed tool call", async () => {
