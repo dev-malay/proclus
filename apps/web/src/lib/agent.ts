@@ -2,6 +2,8 @@
 // this turns them into the small feed the chat renders: prompts, text, and
 // tool activity.
 
+import type { BuildSummary } from './api'
+
 export type StoredToolCall = {
   id: string
   name: string
@@ -32,7 +34,14 @@ export type BuildEvent =
   | { type: 'reasoning'; delta: string; seq?: number }
   | { type: 'tool_start'; id: string; name: string; target?: string; seq?: number }
   | { type: 'tool_result'; id: string; name: string; ok: boolean; seq?: number }
-  | { type: 'done'; text: string; finishReason: string; steps: number; seq?: number }
+  | {
+      type: 'done'
+      text: string
+      finishReason: string
+      steps: number
+      usage?: BuildUsage
+      seq?: number
+    }
   | { type: 'attached'; buildId: string | null; status: BuildStatus; resumed: boolean; seq?: number }
   | { type: 'build_failed'; message: string; seq?: number }
   | { type: 'ping'; seq?: number }
@@ -54,11 +63,17 @@ export type FeedPart = TextPart | ToolPart
 
 export type AssistantFeed = FeedPart[]
 
+export type BuildUsage = {
+  promptTokens: number
+  completionTokens: number
+}
+
 export type FeedItem = {
   key: string
   prompt: string
   assistant: AssistantFeed
   error?: string
+  usage?: BuildUsage
 }
 
 // Text and tools already saved for the build that is still running. A reconnect
@@ -121,6 +136,41 @@ export function historyToFeed(messages: StoredMessage[]): FeedItem[] {
   })
 
   return items
+}
+
+// Build rows store the prompt and the token totals. Matching by prompt keeps
+// duplicated prompts in order and leaves legacy messages without usage alone.
+export function attachBuildUsage(
+  items: FeedItem[],
+  builds: BuildSummary[]
+): FeedItem[] {
+  let cursor = 0
+
+  return items.map((item) => {
+    const index = builds.findIndex(
+      (build, position) => position >= cursor && build.prompt === item.prompt
+    )
+    if (index === -1) return item
+
+    cursor = index + 1
+    const build = builds[index]
+    if (!build) return item
+
+    return {
+      ...item,
+      usage: {
+        promptTokens: build.promptTokens,
+        completionTokens: build.completionTokens
+      }
+    }
+  })
+}
+
+export function setBuildUsage(items: FeedItem[], usage: BuildUsage): FeedItem[] {
+  const last = items[items.length - 1]
+  if (!last) return items
+
+  return [...items.slice(0, -1), { ...last, usage }]
 }
 
 export function resumeWindow(messages: StoredMessage[]): ResumeWindow {

@@ -1,7 +1,7 @@
 import { Elysia, t } from "elysia";
 import { cors } from "@elysiajs/cors";
 import { and, desc, eq } from "drizzle-orm";
-import { db, project } from "@repo/db";
+import { agentBuild, db, project } from "@repo/db";
 import { auth, githubEnabled, WEB_ORIGIN } from "./auth";
 import { AgentBusyError } from "./agent/agent";
 import { startTrackedBuild } from "./agent/buildRunner";
@@ -242,6 +242,44 @@ export const app = new Elysia()
       console.error("message load failed", error);
       set.status = 500;
       return { error: "messages_failed" };
+    }
+  })
+  
+  // Recent builds with token usage, oldest first so the chat can match them.
+  .get("/projects/:id/builds", async ({ params, request, set }) => {
+    const session = await getSession(request.headers);
+
+    if (!session) {
+      set.status = 401;
+      return { error: "unauthorized" };
+    }
+
+    if (!(await ownsProject(session.user.id, params.id))) {
+      set.status = 404;
+      return { error: "project_not_found" };
+    }
+
+    try {
+      const rows = await db
+        .select({
+          id: agentBuild.id,
+          prompt: agentBuild.prompt,
+          status: agentBuild.status,
+          finishReason: agentBuild.finishReason,
+          promptTokens: agentBuild.promptTokens,
+          completionTokens: agentBuild.completionTokens,
+          createdAt: agentBuild.createdAt
+        })
+        .from(agentBuild)
+        .where(eq(agentBuild.projectId, params.id))
+        .orderBy(desc(agentBuild.createdAt))
+        .limit(50);
+
+      return rows.reverse();
+    } catch (error) {
+      console.error("build usage load failed", error);
+      set.status = 500;
+      return { error: "builds_failed" };
     }
   })
   // snapshot history, newest first

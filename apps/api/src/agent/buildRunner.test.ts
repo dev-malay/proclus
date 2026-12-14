@@ -18,7 +18,8 @@ import type {
   ChatMessage,
   FinishReason,
   ProviderClient,
-  ProviderEvent
+  ProviderEvent,
+  Usage
 } from "./types"
 import { WorkspaceManager } from "./workspace"
 
@@ -53,6 +54,8 @@ type StoredBuild = {
   status: BuildStatus
   finishReason?: FinishReason
   error?: string
+  promptTokens: number
+  completionTokens: number
   messages: ChatMessage[]
 }
 
@@ -60,6 +63,7 @@ type StoredBuild = {
 class MemoryStore implements TranscriptStore {
   builds = new Map<string, StoredBuild>()
   batches: MessageBatch[] = []
+  usageUpdates: Array<{ buildId: string; usage: Usage }> = []
   history: ChatMessage[] = []
   historyLoads = 0
   failNextAppend = false
@@ -76,6 +80,8 @@ class MemoryStore implements TranscriptStore {
       projectId: input.projectId,
       prompt: input.prompt,
       status: "running",
+      promptTokens: 0,
+      completionTokens: 0,
       messages: []
     }
     this.nextId += 1
@@ -96,6 +102,15 @@ class MemoryStore implements TranscriptStore {
     build.messages.push(...input.messages)
   }
 
+  async updateUsage(buildId: string, usage: Usage) {
+    const build = this.builds.get(buildId)
+    if (!build) throw new Error("missing build")
+
+    this.usageUpdates.push({ buildId, usage })
+    build.promptTokens = usage.promptTokens
+    build.completionTokens = usage.completionTokens
+  }
+
   async finishBuild(input: BuildFinish) {
     const build = this.builds.get(input.buildId)
     if (!build) throw new Error("missing build")
@@ -103,6 +118,11 @@ class MemoryStore implements TranscriptStore {
     build.status = input.status
     build.finishReason = input.finishReason
     build.error = input.error
+
+    if (input.usage) {
+      build.promptTokens = input.usage.promptTokens
+      build.completionTokens = input.usage.completionTokens
+    }
   }
 
   onlyBuild(): StoredBuild {
@@ -307,6 +327,53 @@ describe("runTrackedBuild", () => {
       content: "old answer"
     })
     expect(firstCall?.[3]).toEqual({ role: "user", content: "add a timer" })
+  })
+
+  test("records token usage for the build", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
+    const runner = new AgentRunner()
+    const script: Script = {
+      turns: [
+        [
+          { type: "text", delta: "done" },
+          {
+            type: "done",
+            finishReason: "stop",
+            reasoning: "",
+            usage: {
+              promptTokens: 120,
+              completionTokens: 40,
+              totalTokens: 160
+            }
+          }
+        ]
+      ],
+      calls: []
+    }
+
+    await runTrackedBuild(projectId, "go", {
+      manager,
+      provider: scriptedProvider(script),
+      store,
+      runner,
+      snapshots
+    })
+
+    const build = store.onlyBuild()
+    expect(build.promptTokens).toBe(120)
+    expect(build.completionTokens).toBe(40)
+    expect(store.usageUpdates).toEqual([
+      {
+        buildId: "build_1",
+        usage: {
+          promptTokens: 120,
+          completionTokens: 40,
+          totalTokens: 160
+        }
+      }
+    ])
   })
 
   test("creates one snapshot after a successful build", async () => {

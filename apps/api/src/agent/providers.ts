@@ -24,6 +24,12 @@ type OpenAIProviderSpec = BaseProviderSpec & {
   // DeepSeek rejects a follow-up tool turn unless the assistant's prior
   // reasoning is echoed back. Other compatible providers reject the field.
   echoReasoning?: boolean;
+  // Lowest supported reasoning effort. Gemini 3 models cannot disable
+  // thinking, so the builder keeps them at the minimal level.
+  
+  reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high";
+  // openai reasoning models use this field instead of max_tokens.
+  maxTokensField?: "max_tokens" | "max_completion_tokens";
 };
 
 type AnthropicProviderSpec = BaseProviderSpec & {
@@ -48,6 +54,7 @@ export const PROVIDERS = {
     baseURL: "https://api.openai.com/v1",
     defaultModel: "gpt-5.4-mini",
     envKey: "OPENAI_API_KEY",
+    maxTokensField: "max_completion_tokens",
   },
   claude: {
     label: "Claude",
@@ -62,6 +69,7 @@ export const PROVIDERS = {
     baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
     defaultModel: "gemini-3.6-flash",
     envKey: "GEMINI_API_KEY",
+    reasoningEffort: "minimal",
   },
   opencode: {
     label: "OpenCode",

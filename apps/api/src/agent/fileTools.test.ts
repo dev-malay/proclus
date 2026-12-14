@@ -128,6 +128,28 @@ describe("list_files", () => {
     expect(content).not.toContain("src/App.tsx");
   });
 
+  test("caps the listing at 200 entries", async () => {
+    const { manager, projectId, dir } = await setup()
+    const many = path.join(dir, "many")
+    await mkdir(many, { recursive: true })
+    await Promise.all(
+      Array.from({ length: 205 }, (_, index) =>
+        writeFile(
+          path.join(many, `file-${String(index).padStart(3, "0")}.txt`),
+          "x"
+        )
+      )
+    )
+
+    const [result] = await run(manager, projectId, [
+      call("list_files", { path: "many" })
+    ])
+
+    expect(result?.ok).toBe(true)
+    expect(result?.content).toContain("truncated at 200 entries")
+    expect(result?.content.split("\n")).toHaveLength(201)
+  })
+
   test("reports a file path and a missing directory", async () => {
     const { manager, projectId } = await setup();
 
@@ -169,6 +191,36 @@ describe("read_file", () => {
     expect(pastEnd?.ok).toBe(false);
     expect(pastEnd?.content).toContain("past the end");
   });
+
+  test("defaults to 300 lines per read", async () => {
+    const { manager, projectId, dir } = await setup()
+    const lines = Array.from(
+      { length: 350 },
+      (_, index) => `line ${index + 1}`
+    )
+    await writeFile(path.join(dir, "long.txt"), lines.join("\n"))
+
+    const [result] = await run(manager, projectId, [
+      call("read_file", { path: "long.txt" })
+    ])
+
+    expect(result?.ok).toBe(true)
+    expect(result?.content).toContain("line 300")
+    expect(result?.content).toContain("use offset 301")
+  })
+
+  test("caps a single tool result at 16,000 characters", async () => {
+    const { manager, projectId, dir } = await setup()
+    await writeFile(path.join(dir, "wide.txt"), "y".repeat(20_000))
+
+    const [result] = await run(manager, projectId, [
+      call("read_file", { path: "wide.txt" })
+    ])
+
+    expect(result?.ok).toBe(true)
+    expect(result?.content.length).toBe(16_000)
+    expect(result?.content).toContain("characters omitted")
+  })
 
   test("rejects missing files, directories, and binary files", async () => {
     const { manager, projectId, dir } = await setup();

@@ -21,5 +21,8 @@ export function createProviderClient(config: AgentConfig): ProviderClient {
     apiKey: config.apiKey,
     model: config.model,
     echoReasoning: "echoReasoning" in spec ? spec.echoReasoning : false,
+    reasoningEffort:
+      "reasoningEffort" in spec ? spec.reasoningEffort : undefined,
+    maxTokensField: "maxTokensField" in spec ? spec.maxTokensField : undefined
   });
 }

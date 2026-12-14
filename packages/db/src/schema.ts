@@ -97,6 +97,8 @@ export const agentBuild = pgTable(
     status: text("status").notNull().default("running"),
     finishReason: text("finish_reason"),
     error: text("error"),
+    promptTokens: integer("prompt_tokens").notNull().default(0),
+    completionTokens: integer("completion_tokens").notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .defaultNow()

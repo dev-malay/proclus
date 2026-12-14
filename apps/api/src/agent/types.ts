@@ -71,6 +71,8 @@ export type ProviderEvent =
 
 export type StreamOptions = {
   signal?: AbortSignal;
+  // Per-request output cap. Providers that support a token limit receive it.
+  maxTokens?: number;
 };
 
 export type ProviderClient = {

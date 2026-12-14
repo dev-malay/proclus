@@ -55,11 +55,11 @@ export class ClaudeProvider implements ProviderClient {
     const response = await this.client.messages.create(
       {
         model: this.config.model,
-        max_tokens: MAX_TOKENS,
+        max_tokens: options?.maxTokens ?? MAX_TOKENS,
         ...(system ? { system } : {}),
         ...(tools.length > 0 ? { tools: translateTools(tools) } : {}),
         messages: turns,
-        stream: true,
+        stream: true
       },
       { signal: options?.signal },
     );

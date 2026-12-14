@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
+  AgentBudgetError,
   AgentBusyError,
   AgentError,
   AgentRunner,
@@ -13,7 +14,9 @@ import type {
   ChatMessage,
   ProviderClient,
   ProviderEvent,
-  ToolDefinition
+  StreamOptions,
+  ToolDefinition,
+  Usage
 } from "./types"
 import { WorkspaceManager } from "./workspace"
 
@@ -42,15 +45,17 @@ type Script = {
   turns: ProviderEvent[][]
   calls: ChatMessage[][]
   tools: ToolDefinition[][]
+  options: StreamOptions[]
 }
 
 // A tiny stand-in for a real model. Each call consumes one scripted turn and
 // records what the loop sent, which is enough to test the wiring without a key.
 function scriptedProvider(script: Script): ProviderClient {
   return {
-    async *stream(messages, tools) {
+    async *stream(messages, tools, options) {
       script.calls.push(structuredClone(messages))
       script.tools.push(structuredClone(tools))
+      script.options.push({ ...options })
 
       const turn = script.turns.shift()
       if (!turn) throw new Error("script ran out of turns")
@@ -61,7 +66,7 @@ function scriptedProvider(script: Script): ProviderClient {
 }
 
 function newScript(turns: ProviderEvent[][]): Script {
-  return { turns, calls: [], tools: [] }
+  return { turns, calls: [], tools: [], options: [] }
 }
 
 afterAll(async () => {
@@ -367,6 +372,120 @@ describe("runAgent", () => {
       ["assistant", "tool"],
       ["assistant"]
     ])
+  })
+
+  test("stops before a request that would exceed the input budget", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([])
+
+    await expect(
+      runAgent(projectId, "go", {
+        manager,
+        provider: scriptedProvider(script),
+        budget: { maxInputTokens: 10, maxOutputTokens: 1000, maxSteps: 2 }
+      })
+    ).rejects.toBeInstanceOf(AgentBudgetError)
+
+    expect(script.calls).toHaveLength(0)
+  })
+
+  test("caps output per step and reports usage after every step", async () => {
+    const { manager, projectId } = await setup()
+    const script = newScript([
+      [
+        {
+          type: "tool_call",
+          call: {
+            id: "call_1",
+            name: "write_file",
+            arguments: { path: "note.txt", content: "x" }
+          }
+        },
+        {
+          type: "done",
+          finishReason: "tool_calls",
+          reasoning: "",
+          usage: {
+            promptTokens: 10,
+            completionTokens: 5,
+            totalTokens: 15
+          }
+        }
+      ],
+      [
+        { type: "text", delta: "done" },
+        {
+          type: "done",
+          finishReason: "stop",
+          reasoning: "",
+          usage: {
+            promptTokens: 20,
+            completionTokens: 6,
+            totalTokens: 26
+          }
+        }
+      ]
+    ])
+    const usageEvents: Usage[] = []
+
+    const result = await runAgent(projectId, "go", {
+      manager,
+      provider: scriptedProvider(script),
+      budget: { maxInputTokens: 50_000, maxOutputTokens: 11, maxSteps: 3 },
+      onUsage: (usage) => {
+        usageEvents.push(usage)
+      }
+    })
+
+    expect(script.options.map((options) => options.maxTokens)).toEqual([11, 6])
+    expect(usageEvents).toHaveLength(2)
+    expect(usageEvents[0]).toMatchObject({
+      promptTokens: 10,
+      completionTokens: 5
+    })
+    expect(usageEvents[1]).toMatchObject({
+      promptTokens: 30,
+      completionTokens: 11
+    })
+    expect(result.usage).toMatchObject({
+      promptTokens: 30,
+      completionTokens: 11,
+      totalTokens: 41
+    })
+  })
+
+  test("caps a single tool result", async () => {
+    const { manager, projectId, dir } = await setup()
+    await writeFile(path.join(dir, "large.txt"), "x".repeat(20_000))
+    const script = newScript([
+      [
+        {
+          type: "tool_call",
+          call: {
+            id: "call_1",
+            name: "read_file",
+            arguments: { path: "large.txt" }
+          }
+        },
+        { type: "done", finishReason: "tool_calls", reasoning: "" }
+      ],
+      [
+        { type: "text", delta: "done" },
+        { type: "done", finishReason: "stop", reasoning: "" }
+      ]
+    ])
+
+    await runAgent(projectId, "go", {
+      manager,
+      provider: scriptedProvider(script)
+    })
+
+    const toolTurn = script.calls[1]?.[3]
+    if (toolTurn?.role !== "tool") throw new Error("expected a tool turn")
+
+    const content = toolTurn.content[0]?.content ?? ""
+    expect(content.length).toBeLessThanOrEqual(16_000)
+    expect(content).toContain("truncated")
   })
 
   test("refuses to start when already aborted", async () => {
