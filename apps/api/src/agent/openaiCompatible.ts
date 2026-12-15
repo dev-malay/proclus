@@ -137,7 +137,21 @@ export class OpenAICompatibleProvider implements ProviderClient {
       const delta = choice.delta;
 
       if (delta.content) {
-        yield { type: "text", delta: delta.content };
+        // Gemini streams thought summaries as ordinary content deltas. The
+        // marker is the only signal, so those deltas become reasoning instead
+        // of answer text.
+        if (isThoughtSummary(delta)) {
+          reasoning += delta.content;
+          yield { type: "reasoning", delta: delta.content };
+        } else {
+          // The closing tag can arrive on an unmarked delta after the thought
+          // summary ends.
+          const visible = stripThoughtTags(delta.content);
+
+          if (visible.length > 0) {
+            yield { type: "text", delta: visible };
+          }
+        }
       }
 
       // Not part of the OpenAI schema, so it is read through a narrow cast.
@@ -202,6 +216,26 @@ export class OpenAICompatibleProvider implements ProviderClient {
 
     yield { type: "done", finishReason, usage, reasoning };
   }
+}
+
+// Gemini sets extra_content.google.thought on content deltas that carry a
+// thought summary. Some gateways use the flat thought field instead.
+function isThoughtSummary(delta: unknown): boolean {
+  if (typeof delta !== "object" || delta === null) return false;
+
+  const extra = (delta as { extra_content?: unknown }).extra_content;
+
+  if (typeof extra !== "object" || extra === null) return false;
+
+  const record = extra as { google?: { thought?: unknown }; thought?: unknown };
+
+  return record.google?.thought === true || record.thought === true;
+}
+
+// Gemini wraps thought summaries in <thought> tags. Marked deltas are routed
+// to reasoning, but the closing tag can arrive without the marker.
+function stripThoughtTags(text: string): string {
+  return text.replaceAll("<thought>", "").replaceAll("</thought>", "");
 }
 
 function translateUsage(raw: CompatUsage | null | undefined): Usage | undefined {

@@ -403,6 +403,56 @@ describe("OpenAI-compatible provider", () => {
     }
   });
 
+  test("routes Gemini thought summaries to reasoning", async () => {
+    const { fetch } = sseFetch([
+      chatChunk({
+        choices: [
+          {
+            index: 0,
+            delta: {
+              content: "<thought>checking the rules</thought>",
+              extra_content: { google: { thought: true } },
+            },
+            finish_reason: null,
+          },
+        ],
+      }),
+      chatChunk({
+        choices: [
+          {
+            index: 0,
+            delta: { content: "</thought>App: done" },
+            finish_reason: null,
+          },
+        ],
+      }),
+      chatChunk({
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      }),
+      "data: [DONE]\n\n",
+    ]);
+
+    const provider = new OpenAICompatibleProvider({
+      baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+      apiKey: "test-key",
+      model: "test-model",
+      fetch,
+    });
+
+    const events = await collect(provider.stream(CONTEXT, []));
+
+    expect(events[0]).toEqual({
+      type: "reasoning",
+      delta: "<thought>checking the rules</thought>",
+    });
+    expect(events[1]).toEqual({ type: "text", delta: "App: done" });
+    expect(events[2]).toMatchObject({
+      type: "done",
+      finishReason: "stop",
+      reasoning: "<thought>checking the rules</thought>",
+    });
+  });
+
   test("assembles fragmented tool calls by index", async () => {
     const { fetch } = sseFetch([
       chatChunk({
