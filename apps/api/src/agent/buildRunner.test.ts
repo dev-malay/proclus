@@ -16,6 +16,7 @@ import type {
   ProjectContext,
   TranscriptStore
 } from "./transcript"
+import { ProviderError } from "./types"
 import type {
   ChatMessage,
   FinishReason,
@@ -841,6 +842,129 @@ describe("runTrackedBuild", () => {
     expect(store.onlyBuild().status).toBe("done")
     expect(snapshots.calls).toHaveLength(0)
     expect(errors).toBe(1)
+  })
+
+  test("keeps a validated workspace when the provider fails after a write", async () => {
+    const { manager, projectId, dir } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
+    const runner = new AgentRunner()
+    const events: AgentEvent[] = []
+    let calls = 0
+    const provider: ProviderClient = {
+      async *stream() {
+        calls += 1
+
+        if (calls === 1) {
+          yield { type: "text", delta: "Plan: src/App.tsx" }
+          yield {
+            type: "tool_call",
+            call: {
+              id: "call_1",
+              name: "write_file",
+              arguments: {
+                path: "src/App.tsx",
+                content:
+                  "export default function App() { return <p>hello</p> }\n"
+              }
+            }
+          }
+          yield {
+            type: "done",
+            finishReason: "tool_calls",
+            reasoning: "",
+            usage: {
+              promptTokens: 10,
+              completionTokens: 5,
+              totalTokens: 15
+            }
+          }
+          return
+        }
+
+        throw new ProviderError("provider down")
+      }
+    }
+    const original = console.error
+    console.error = () => {}
+
+    try {
+      const result = await runTrackedBuild(projectId, "build a hello page", {
+        manager,
+        provider,
+        store,
+        runner,
+        snapshots,
+        mode: "new",
+        validate: async () => PASSING_VALIDATION,
+        onEvent: (event) => {
+          events.push(event)
+        }
+      })
+
+      expect(result.result.text).toContain("App: build a hello page")
+      expect(result.result.text).toContain("Issues:")
+    } finally {
+      console.error = original
+    }
+
+    const build = store.onlyBuild()
+    expect(build.status).toBe("done")
+    expect(build.error).toBeUndefined()
+    expect(build.promptTokens).toBe(10)
+    expect(build.completionTokens).toBe(5)
+    expect(store.summaries).toHaveLength(1)
+    expect(store.summaries[0]?.description).toBe("build a hello page")
+    expect(store.summaries[0]?.issues[0]).toContain("provider stopped")
+    expect(snapshots.calls).toHaveLength(1)
+    expect(events.at(-1)?.type).toBe("done")
+    expect(await readFile(path.join(dir, "src", "App.tsx"), "utf8")).toContain(
+      "hello"
+    )
+  })
+
+  test("fails the build when a tool turn cannot be saved after a write", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots()
+    const runner = new AgentRunner()
+    const provider: ProviderClient = {
+      async *stream() {
+        yield {
+          type: "tool_call",
+          call: {
+            id: "call_1",
+            name: "write_file",
+            arguments: {
+              path: "src/App.tsx",
+              content:
+                "export default function App() { return <p>hello</p> }\n"
+            }
+          }
+        }
+        yield { type: "done", finishReason: "tool_calls", reasoning: "" }
+      }
+    }
+
+    await expect(
+      runTrackedBuild(projectId, "build it", {
+        manager,
+        provider,
+        store,
+        runner,
+        snapshots,
+        mode: "new",
+        validate: async () => PASSING_VALIDATION,
+        onEvent: (event) => {
+          if (event.type === "tool_result") store.failNextAppend = true
+        }
+      })
+    ).rejects.toThrow("write failed")
+
+    expect(store.onlyBuild().status).toBe("error")
+    expect(store.onlyBuild().error).toBe("write failed")
+    expect(store.summaries).toEqual([])
+    expect(snapshots.calls).toHaveLength(0)
   })
 
   test("marks the build failed when the provider throws", async () => {
