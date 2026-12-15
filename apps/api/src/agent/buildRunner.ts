@@ -14,7 +14,7 @@ import {
   type BuildStatus,
   type TranscriptStore
 } from "./transcript"
-import type { ChatMessage, Usage } from "./types"
+import { ProviderError, type ChatMessage, type Usage } from "./types"
 import {
   buildRepairContext,
   formatValidationErrors,
@@ -56,6 +56,9 @@ const SNAPSHOT_LABEL_MAX = 120
 const SUMMARY_FILES_MAX = 100
 const MAX_REPAIR_ATTEMPTS = 2
 const REPAIR_MAX_STEPS = 4
+// Tool results report each successful write on its own line. A batch can hold
+// both successes and failures, so the overall ok flag is not enough.
+const CHANGED_FILE = /^(wrote|replaced|deleted)\b/m
 
 const activeBuilds = new Set<string>()
 
@@ -136,11 +139,24 @@ export async function startTrackedBuild(
   activeBuilds.add(projectId)
 
   const completion = (async () => {
+    let mutated = false
+    let latestUsage: Usage | undefined
+
     try {
-      const saveTurn = (messages: ChatMessage[]) =>
-        store.appendMessages({ buildId: build.id, projectId, messages })
+      const saveTurn = (messages: ChatMessage[]) => {
+        for (const message of messages) {
+          if (message.role !== "tool") continue
+          if (message.content.some((result) => CHANGED_FILE.test(result.content))) {
+            mutated = true
+          }
+        }
+
+        return store.appendMessages({ buildId: build.id, projectId, messages })
+      }
 
       const reportUsage = async (usage: Usage) => {
+        latestUsage = usage
+
         try {
           await onUsage?.(usage)
         } catch (error) {
@@ -160,15 +176,46 @@ export async function startTrackedBuild(
         onEvent?.(event)
       }
 
-      const result = await runner.run(projectId, prompt, {
-        ...runOptions,
-        mode: runOptions.mode ?? (isNewProject ? "new" : "edit"),
-        context: agentContext,
-        validate,
-        onEvent: forwardEvent,
-        onTurn: saveTurn,
-        onUsage: reportUsage
-      })
+      let result: AgentRunResult
+
+      try {
+        result = await runner.run(projectId, prompt, {
+          ...runOptions,
+          mode: runOptions.mode ?? (isNewProject ? "new" : "edit"),
+          context: agentContext,
+          validate,
+          onEvent: forwardEvent,
+          onTurn: saveTurn,
+          onUsage: reportUsage
+        })
+      } catch (error) {
+        // A provider can fail after the files are written. Keep a workspace
+        // that compiles instead of throwing away a usable app. A failed
+        // database write or a local error still fails the build.
+        if (
+          !mutated ||
+          runOptions.signal?.aborted ||
+          !isProviderFailure(error)
+        ) {
+          throw error
+        }
+
+        const check = await validate(projectId, manager, {
+          signal: runOptions.signal
+        })
+
+        if (!check.ok) throw error
+
+        console.error("build recovered after provider failure", error)
+
+        result = {
+          messages: [],
+          text: recoverySummary(prompt),
+          finishReason: "stop",
+          steps: 0,
+          usage: latestUsage
+        }
+      }
 
       let finalText = result.text
       let finishReason = result.finishReason
@@ -304,10 +351,33 @@ function errorMessage(error: unknown): string {
   return message.slice(0, 2000)
 }
 
+function isProviderFailure(error: unknown): boolean {
+  if (error instanceof ProviderError) return true
+  if (typeof error !== "object" || error === null) return false
+
+  const status = (error as { status?: unknown }).status
+  return typeof status === "number"
+}
+
 export function snapshotLabel(prompt: string): string {
   const text = prompt.trim().replace(/\s+/g, " ")
   if (text.length <= SNAPSHOT_LABEL_MAX) return text
   return `${text.slice(0, SNAPSHOT_LABEL_MAX - 3)}...`
+}
+
+// A build whose files compile still deserves a summary when the provider drops
+// out. The next build reads this text as the project summary.
+function recoverySummary(prompt: string): string {
+  const line = prompt.trim().replace(/\s+/g, " ")
+  const app = line.length > 160 ? `${line.slice(0, 157)}...` : line
+
+  return [
+    `App: ${app || "Generated app"}`,
+    "Completed:",
+    "- Wrote the requested files and the app compiles",
+    "Issues:",
+    "- The model provider stopped before the final summary. Send another message to refine the app."
+  ].join("\n")
 }
 
 function hasSummaryLayout(text: string): boolean {

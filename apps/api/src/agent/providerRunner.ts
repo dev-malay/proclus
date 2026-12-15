@@ -23,15 +23,23 @@ import { ProviderError } from "./types"
 const DEFAULT_MAX_ATTEMPTS = 3
 const DEFAULT_BASE_DELAY_MS = 1_000
 const DEFAULT_MAX_DELAY_MS = 30_000
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 30_000
+const DEFAULT_MAX_COOLDOWN_WAIT_MS = 60_000
+const DEFAULT_MAX_TOTAL_WAIT_MS = 90_000
 const RATE_LIMIT_COOLDOWN_MS = 60_000
 const SERVICE_COOLDOWN_MS = 30_000
 const DEAD_KEY_COOLDOWN_MS = 5 * 60_000
 const MODEL_COOLDOWN_MS = 10 * 60_000
+// A capped provider needs enough room left for a useful reply. Anything below
+// this is a summary sized request, not a file write.
+const MIN_CAPPED_OUTPUT_TOKENS = 512
 const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504])
 const DEAD_KEY_STATUS = new Set([401, 403])
 const TRANSIENT_ERRORS = new Set([
   "APIConnectionError",
   "APIConnectionTimeoutError",
+  "AbortError",
+  "APIUserAbortError",
   "TimeoutError",
   "FetchError"
 ])
@@ -52,12 +60,16 @@ type Failure = {
   message: string
 }
 
-type PreparedCandidate = {
+type RunnerCandidate = {
   config: AgentCandidate
   label: string
   keyScope: string
   modelScope: string
   client: ProviderClient
+}
+
+type PreparedCandidate = RunnerCandidate & {
+  streamOptions: StreamOptions | undefined
 }
 
 export type ProviderRunnerOptions = {
@@ -69,6 +81,9 @@ export type ProviderRunnerOptions = {
   maxAttempts?: number
   baseDelayMs?: number
   maxDelayMs?: number
+  streamIdleTimeoutMs?: number
+  maxCooldownWaitMs?: number
+  maxTotalWaitMs?: number
   log?: (message: string) => void
 }
 
@@ -115,13 +130,16 @@ export class ProviderCooldowns {
 export const providerCooldowns = new ProviderCooldowns()
 
 export class ProviderRunner implements ProviderClient {
-  private readonly candidates: PreparedCandidate[]
+  private readonly candidates: RunnerCandidate[]
   private readonly cooldowns: ProviderCooldowns
   private readonly sleep: SleepFunction
   private readonly now: () => number
   private readonly maxAttempts: number
   private readonly baseDelayMs: number
   private readonly maxDelayMs: number
+  private readonly streamIdleTimeoutMs: number
+  private readonly maxCooldownWaitMs: number
+  private readonly maxTotalWaitMs: number
   private readonly log: (message: string) => void
 
   constructor(options: ProviderRunnerOptions) {
@@ -131,6 +149,11 @@ export class ProviderRunner implements ProviderClient {
     this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
     this.baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS
     this.maxDelayMs = options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS
+    this.streamIdleTimeoutMs =
+      options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
+    this.maxCooldownWaitMs =
+      options.maxCooldownWaitMs ?? DEFAULT_MAX_COOLDOWN_WAIT_MS
+    this.maxTotalWaitMs = options.maxTotalWaitMs ?? DEFAULT_MAX_TOTAL_WAIT_MS
     this.log = options.log ?? ((message) => console.warn(message))
 
     const createClient = options.createClient ?? createProviderClient
@@ -162,116 +185,225 @@ export class ProviderRunner implements ProviderClient {
       throw new ProviderError("no model provider is configured")
     }
 
-    const estimated =
-      estimateRequestTokens(messages, tools) + (options?.maxTokens ?? 0)
-    const eligible = this.candidates.filter((candidate) =>
-      fitsRequest(candidate.config, estimated)
-    )
+    const prepared = this.prepareCandidates(messages, tools, options)
 
-    if (eligible.length === 0) {
+    if (prepared.length === 0) {
       throw new ProviderError(
-        `the request is too large for the configured providers (${estimated} tokens)`
+        `the request is too large for the configured providers (${estimateRequestTokens(messages, tools)} input tokens)`
       )
     }
 
     const failures: string[] = []
-    let earliestCooldown = Number.POSITIVE_INFINITY
+    let totalWaited = 0
 
-    for (const candidate of eligible) {
+    while (true) {
+      const passFailures: string[] = []
+
+      for (const candidate of prepared) {
+        const remaining = Math.max(
+          this.cooldowns.remaining(candidate.keyScope),
+          this.cooldowns.remaining(candidate.modelScope)
+        )
+
+        if (remaining > 0) {
+          this.log(
+            `${candidate.label} skipped for ${Math.ceil(remaining / 1000)}s`
+          )
+          continue
+        }
+
+        for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
+          let emitted = false
+          let timedOut = false
+          const link = linkAbort(options?.signal)
+          let timer: ReturnType<typeof setTimeout> | undefined
+
+          const armTimer = () => {
+            if (timer) clearTimeout(timer)
+            timer = setTimeout(() => {
+              timedOut = true
+              link.controller.abort()
+            }, this.streamIdleTimeoutMs)
+          }
+
+          armTimer()
+
+          try {
+            const attemptOptions = {
+              ...candidate.streamOptions,
+              signal: link.controller.signal
+            }
+
+            for await (const event of candidate.client.stream(
+              messages,
+              tools,
+              attemptOptions
+            )) {
+              emitted = true
+              armTimer()
+              yield event
+            }
+
+            this.cooldowns.clear(candidate.keyScope)
+            this.cooldowns.clear(candidate.modelScope)
+            return
+          } catch (error) {
+            if (options?.signal?.aborted) throw error
+
+            const failure = readFailure(error, this.now())
+
+            // A partial turn cannot be replayed without duplicating output.
+            if (emitted) {
+              throw new ProviderError(
+                timedOut
+                  ? `${candidate.label} stalled after streaming started`
+                  : `${candidate.label} failed after streaming started: ${failure.message}`,
+                { cause: error }
+              )
+            }
+
+            // A provider that never starts a response is unhealthy. Move to
+            // the next candidate instead of waiting for the SDK timeout.
+            if (timedOut) {
+              this.cooldowns.cool(candidate.keyScope, SERVICE_COOLDOWN_MS)
+              passFailures.push(
+                `${candidate.label}: no response within ${Math.ceil(this.streamIdleTimeoutMs / 1000)}s`
+              )
+              this.log(
+                `${candidate.label} timed out; cooling for ${SERVICE_COOLDOWN_MS / 1000}s`
+              )
+              break
+            }
+
+            if (
+              failure.status !== undefined &&
+              DEAD_KEY_STATUS.has(failure.status)
+            ) {
+              this.cooldowns.cool(candidate.keyScope, DEAD_KEY_COOLDOWN_MS)
+              passFailures.push(`${candidate.label}: key rejected`)
+              this.log(
+                `${candidate.label} key rejected; cooling for ${DEAD_KEY_COOLDOWN_MS / 1000}s`
+              )
+              break
+            }
+
+            if (failure.status === 404) {
+              this.cooldowns.cool(candidate.modelScope, MODEL_COOLDOWN_MS)
+              passFailures.push(`${candidate.label}: model unavailable`)
+              this.log(
+                `${candidate.label} model unavailable; cooling for ${MODEL_COOLDOWN_MS / 1000}s`
+              )
+              break
+            }
+
+            if (!failure.retryable) throw error
+
+            const delay =
+              failure.retryAfterMs ??
+              backoffDelay(attempt, this.baseDelayMs, this.maxDelayMs)
+
+            if (attempt >= this.maxAttempts || delay > this.maxDelayMs) {
+              const cooldown =
+                failure.retryAfterMs ?? cooldownForStatus(failure.status)
+              this.cooldowns.cool(candidate.keyScope, cooldown)
+              passFailures.push(`${candidate.label}: ${failure.message}`)
+              this.log(
+                `${candidate.label} cooling for ${Math.ceil(cooldown / 1000)}s`
+              )
+              break
+            }
+
+            this.log(`${candidate.label} retry ${attempt} in ${delay} ms`)
+            await this.sleep(delay, options?.signal)
+          } finally {
+            if (timer) clearTimeout(timer)
+            link.cleanup()
+          }
+        }
+      }
+
+      failures.push(...passFailures)
+
+      const nextWait = this.nextCooldownWait(prepared)
+
+      // A short cooldown is a pause, not a failure. A simple build should not
+      // die because its only provider is briefly overloaded.
+      if (
+        nextWait <= this.maxCooldownWaitMs &&
+        totalWaited + nextWait <= this.maxTotalWaitMs
+      ) {
+        this.log(
+          `waiting ${Math.ceil(nextWait / 1000)}s for a provider to recover`
+        )
+        await this.sleep(nextWait, options?.signal)
+        totalWaited += nextWait
+        continue
+      }
+
+      if (failures.length === 0) {
+        const seconds = Math.ceil(nextWait / 1000)
+        throw new ProviderError(
+          `all providers are cooling down; retry in ${seconds}s`
+        )
+      }
+
+      throw new ProviderError(`all providers failed: ${failures.join("; ")}`)
+    }
+  }
+
+  private prepareCandidates(
+    messages: ChatMessage[],
+    tools: ToolDefinition[],
+    options?: StreamOptions
+  ): PreparedCandidate[] {
+    const estimatedInput = estimateRequestTokens(messages, tools)
+    const requestedMax = options?.maxTokens
+    const prepared: PreparedCandidate[] = []
+
+    for (const candidate of this.candidates) {
+      const cap = candidate.config.maxRequestTokens
+
+      if (cap === undefined) {
+        prepared.push({ ...candidate, streamOptions: options })
+        continue
+      }
+
+      const room = cap - estimatedInput
+
+      if (room < MIN_CAPPED_OUTPUT_TOKENS) {
+        this.log(
+          `${candidate.label} skipped: ${estimatedInput} input tokens leave ${room} for output`
+        )
+        continue
+      }
+
+      // A free tier caps the whole request, not just the prompt. Give the
+      // candidate whatever room remains instead of skipping a small request
+      // because the default output budget is large.
+      const maxTokens =
+        requestedMax === undefined ? room : Math.min(requestedMax, room)
+      const streamOptions =
+        maxTokens === requestedMax ? options : { ...options, maxTokens }
+
+      prepared.push({ ...candidate, streamOptions })
+    }
+
+    return prepared
+  }
+
+  private nextCooldownWait(candidates: PreparedCandidate[]): number {
+    let wait = Number.POSITIVE_INFINITY
+
+    for (const candidate of candidates) {
       const remaining = Math.max(
         this.cooldowns.remaining(candidate.keyScope),
         this.cooldowns.remaining(candidate.modelScope)
       )
 
-      if (remaining > 0) {
-        earliestCooldown = Math.min(earliestCooldown, remaining)
-        this.log(
-          `${candidate.label} skipped for ${Math.ceil(remaining / 1000)}s`
-        )
-        continue
-      }
-
-      for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
-        let emitted = false
-
-        try {
-          for await (const event of candidate.client.stream(
-            messages,
-            tools,
-            options
-          )) {
-            emitted = true
-            yield event
-          }
-
-          this.cooldowns.clear(candidate.keyScope)
-          this.cooldowns.clear(candidate.modelScope)
-          return
-        } catch (error) {
-          if (options?.signal?.aborted) throw error
-
-          const failure = readFailure(error, this.now())
-
-          // A partial turn cannot be replayed without duplicating output.
-          if (emitted) {
-            throw new ProviderError(
-              `${candidate.label} failed after streaming started: ${failure.message}`,
-              { cause: error }
-            )
-          }
-
-          if (
-            failure.status !== undefined &&
-            DEAD_KEY_STATUS.has(failure.status)
-          ) {
-            this.cooldowns.cool(candidate.keyScope, DEAD_KEY_COOLDOWN_MS)
-            failures.push(`${candidate.label}: key rejected`)
-            this.log(
-              `${candidate.label} key rejected; cooling for ${DEAD_KEY_COOLDOWN_MS / 1000}s`
-            )
-            break
-          }
-
-          if (failure.status === 404) {
-            this.cooldowns.cool(candidate.modelScope, MODEL_COOLDOWN_MS)
-            failures.push(`${candidate.label}: model unavailable`)
-            this.log(
-              `${candidate.label} model unavailable; cooling for ${MODEL_COOLDOWN_MS / 1000}s`
-            )
-            break
-          }
-
-          if (!failure.retryable) throw error
-
-          const delay =
-            failure.retryAfterMs ??
-            backoffDelay(attempt, this.baseDelayMs, this.maxDelayMs)
-
-          if (attempt >= this.maxAttempts || delay > this.maxDelayMs) {
-            const cooldown =
-              failure.retryAfterMs ?? cooldownForStatus(failure.status)
-            this.cooldowns.cool(candidate.keyScope, cooldown)
-            failures.push(`${candidate.label}: ${failure.message}`)
-            this.log(
-              `${candidate.label} cooling for ${Math.ceil(cooldown / 1000)}s`
-            )
-            break
-          }
-
-          this.log(`${candidate.label} retry ${attempt} in ${delay} ms`)
-          await this.sleep(delay, options?.signal)
-        }
-      }
+      if (remaining > 0) wait = Math.min(wait, remaining)
     }
 
-    if (failures.length === 0) {
-      const seconds = Math.ceil(earliestCooldown / 1000)
-      throw new ProviderError(
-        `all providers are cooling down; retry in ${seconds}s`
-      )
-    }
-
-    throw new ProviderError(`all providers failed: ${failures.join("; ")}`)
+    return wait
   }
 }
 
@@ -343,9 +475,29 @@ export function abortableSleep(
   })
 }
 
-function fitsRequest(candidate: AgentCandidate, estimated: number): boolean {
-  if (candidate.maxRequestTokens === undefined) return true
-  return estimated <= candidate.maxRequestTokens
+type LinkedAbort = {
+  controller: AbortController
+  cleanup: () => void
+}
+
+// One attempt needs its own timeout without losing the caller's abort.
+function linkAbort(parent?: AbortSignal): LinkedAbort {
+  const controller = new AbortController()
+
+  if (!parent) return { controller, cleanup: () => {} }
+
+  if (parent.aborted) {
+    controller.abort(parent.reason)
+    return { controller, cleanup: () => {} }
+  }
+
+  const onAbort = () => controller.abort(parent.reason)
+  parent.addEventListener("abort", onAbort, { once: true })
+
+  return {
+    controller,
+    cleanup: () => parent.removeEventListener("abort", onAbort)
+  }
 }
 
 function keyFingerprint(apiKey: string): string {
@@ -366,12 +518,26 @@ function readFailure(error: unknown, now: number): Failure {
 
   return {
     status,
-    retryAfterMs: findRetryAfter(error, now),
+    retryAfterMs: findRetryAfter(error, now) ?? parseMessageDelay(message),
     retryable:
       (status !== undefined && RETRYABLE_STATUS.has(status)) ||
       (status === undefined && isTransientError(error)),
     message: firstLine(message).slice(0, 200)
   }
+}
+
+// Some providers put the wait in the message instead of a Retry-After header.
+// Groq writes "please try again in 2.52s".
+export function parseMessageDelay(message: string): number | undefined {
+  const match = /try again in (\d+(?:\.\d+)?)\s*(ms|s)\b/i.exec(message)
+
+  if (!match) return undefined
+
+  const value = Number(match[1])
+
+  if (!Number.isFinite(value)) return undefined
+
+  return Math.ceil(match[2]?.toLowerCase() === "s" ? value * 1000 : value)
 }
 
 function findStatus(error: unknown, depth = 0): number | undefined {

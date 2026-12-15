@@ -34,6 +34,10 @@ const MUTATION_TOOLS = new Set([
   "delete_file"
 ]);
 
+function isMutationTool(name: string): boolean {
+  return MUTATION_TOOLS.has(name);
+}
+
 const SYSTEM_PROMPT = `You build web apps in a Vite + React + TypeScript workspace.
 
 The app starts at index.html, loads src/main.tsx, and renders src/App.tsx. Work on that real app, not a separate demo page. All file paths are relative to the project root.
@@ -70,9 +74,8 @@ Issues:
 Do not paste the whole code.`;
 
 const NEW_PROJECT_RULES = `This is a new app. Work in this order:
-1. Reply with a short plan that lists the files to write. Plan at most 6 files, never more than 8. The plan step is not the final answer and should not call tools.
-2. Write those files together in one write_files call. Do not write one file per step.
-3. Then reply with the summary layout above.
+1. In your first reply, write a one-line plan and call write_files with the complete files in the same turn. Plan at most 6 files, never more than 8.
+2. Then reply with the summary layout above.
 
 For a minimal app, strongly prefer src/App.tsx, src/index.css, and src/types.ts. Split into components only when the app genuinely needs it.`;
 
@@ -425,7 +428,7 @@ function mutatedWorkspace(
   return calls.some((call, index) => {
     const result = results[index];
 
-    if (!result || !MUTATION_TOOLS.has(call.name)) return false;
+    if (!result || !isMutationTool(call.name)) return false;
     if (result.ok) return true;
 
     // A batch can write some files while another item fails.
