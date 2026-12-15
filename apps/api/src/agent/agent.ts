@@ -1,6 +1,5 @@
-import { createProviderClient } from "./client";
+import { createReliableProvider } from "./providerRunner";
 import { executeFileTools, FILE_TOOLS } from "./fileTools";
-import { resolveAgentConfig } from "./providers";
 import type {
   ChatMessage,
   FinishReason,
@@ -173,9 +172,7 @@ export async function runAgent(
   const manager = options.manager ?? workspaces;
   await manager.ensure(projectId);
 
-  const provider =
-    options.provider ??
-    createProviderClient(resolveAgentConfig(process.env));
+  const provider = options.provider ?? createReliableProvider(process.env);
   const mode = options.mode ?? "edit";
   const defaultSteps = mode === "new" ? NEW_BUILD_STEPS : EDIT_BUILD_STEPS;
   const budget: AgentBudget = {
@@ -322,7 +319,7 @@ export async function runAgent(
         if (!validation.ok) {
           messages.push({
             role: "user",
-            content: `the ts build failed after the last file change. Fix these errors before finishing:\n\n${formatValidationErrors(validation.errors)}`
+            content: `TypeScript build failed after the last file change. Fix these errors before finishing:\n\n${formatValidationErrors(validation.errors)}`
           });
         }
       }

@@ -277,6 +277,27 @@ describe("OpenAI-compatible provider", () => {
     expect(calls[0]?.body).not.toHaveProperty("max_tokens");
   });
 
+  test("sends a prompt cache key when configured", async () => {
+    const { calls, fetch } = sseFetch([
+      chatChunk({
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }]
+      }),
+      "data: [DONE]\n\n"
+    ]);
+
+    const provider = new OpenAICompatibleProvider({
+      baseURL: "https://api.openai.com/v1",
+      apiKey: "sk-test",
+      model: "gpt-test",
+      promptCacheKey: "proclus-builder",
+      fetch
+    });
+
+    await collect(provider.stream(CONTEXT, []));
+
+    expect(calls[0]?.body.prompt_cache_key).toBe("proclus-builder");
+  });
+
   test("echoes reasoning only when the provider asks for it", () => {
     expect(translateChatMessages(CONTEXT, true)[2]).toHaveProperty(
       "reasoning_content",
@@ -534,6 +555,7 @@ describe("OpenAI-compatible provider", () => {
         },
       ],
       false,
+      true
     );
 
     expect(turn).toMatchObject({
@@ -545,6 +567,38 @@ describe("OpenAI-compatible provider", () => {
     });
     expect(
       (turn as { tool_calls: Record<string, unknown>[] }).tool_calls[1],
+    ).not.toHaveProperty("extra_content");
+  });
+
+  test("drops provider data for providers that do not need it", () => {
+    const providerData = {
+      google: { thought_signature: "sig-abc" }
+    };
+
+    const [turn] = translateChatMessages(
+      [
+        {
+          role: "assistant",
+          content: {
+            text: "",
+            reasoning: "",
+            toolCalls: [
+              {
+                id: "call_1",
+                name: "read_file",
+                arguments: { path: "a.ts" },
+                providerData
+              }
+            ]
+          }
+        }
+      ],
+      false
+    );
+
+    expect(turn).toMatchObject({ role: "assistant" });
+    expect(
+      (turn as { tool_calls: Record<string, unknown>[] }).tool_calls[0]
     ).not.toHaveProperty("extra_content");
   });
 
@@ -723,9 +777,15 @@ describe("Claude provider", () => {
     expect(call.body).toMatchObject({
       model: "claude-haiku-4-5",
       max_tokens: 16_000,
-      stream: true,
-      system: "You build apps.",
+      stream: true
     });
+    expect(call.body.system).toEqual([
+      {
+        type: "text",
+        text: "You build apps.",
+        cache_control: { type: "ephemeral" }
+      }
+    ]);
     expect(call.body.messages).toHaveLength(3);
     expect(call.body.messages[0]).toEqual({
       role: "user",
@@ -752,7 +812,8 @@ describe("Claude provider", () => {
         name: "read_file",
         description: "Read a file from the project.",
         input_schema: READ_TOOL.parameters,
-      },
+        cache_control: { type: "ephemeral" }
+      }
     ]);
   });
 

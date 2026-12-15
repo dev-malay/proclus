@@ -54,6 +54,11 @@ export type OpenAICompatibleConfig = {
   // DeepSeek rejects a follow-up tool turn unless the assistant's prior
   // reasoning is echoed back. Other providers reject the unknown field.
   echoReasoning?: boolean;
+  // Gemini requires the thought signature from the original tool call. Other
+  // providers drop it when a fallback switches protocols.
+  echoToolExtra?: boolean;
+  // Stable prefix cache routing for providers that accept a cache key.
+  promptCacheKey?: string;
   // Providers with reasoning controls accept an effort level. Gemini uses
   // this to keep thinking at its lowest supported setting for code edits.
   reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high";
@@ -78,6 +83,9 @@ export class OpenAICompatibleProvider implements ProviderClient {
     this.client = new OpenAI({
       baseURL: config.baseURL,
       apiKey: config.apiKey,
+      // Retry and fallback live in the provider runner, so every attempt can
+      // honor Retry-After and per-key cooldowns.
+      maxRetries: 0,
       fetch: config.fetch,
     });
   }
@@ -93,8 +101,12 @@ export class OpenAICompatibleProvider implements ProviderClient {
         messages: translateMessages(
           messages,
           this.config.echoReasoning ?? false,
+          this.config.echoToolExtra ?? false
         ) as ChatCompletionMessageParam[],
         ...(tools.length > 0 ? { tools: translateTools(tools) } : {}),
+        ...(this.config.promptCacheKey
+          ? { prompt_cache_key: this.config.promptCacheKey }
+          : {}),
         ...(options?.maxTokens !== undefined
           ? {
               [this.config.maxTokensField ?? "max_tokens"]: options.maxTokens
@@ -210,6 +222,7 @@ function translateUsage(raw: CompatUsage | null | undefined): Usage | undefined 
 export function translateMessages(
   messages: ChatMessage[],
   echoReasoning: boolean,
+  echoToolExtra = false
 ): CompatMessage[] {
   return messages.flatMap((message): CompatMessage | CompatMessage[] => {
     switch (message.role) {
@@ -235,7 +248,7 @@ export function translateMessages(
               name: call.name,
               arguments: JSON.stringify(call.arguments),
             },
-            ...(call.providerData !== undefined
+            ...(echoToolExtra && call.providerData !== undefined
               ? { extra_content: call.providerData }
               : {}),
           }));

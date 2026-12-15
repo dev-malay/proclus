@@ -21,6 +21,9 @@ export function createProviderClient(config: AgentConfig): ProviderClient {
     apiKey: config.apiKey,
     model: config.model,
     echoReasoning: "echoReasoning" in spec ? spec.echoReasoning : false,
+    echoToolExtra: "echoToolExtra" in spec ? spec.echoToolExtra : false,
+    promptCacheKey:
+      "promptCacheKey" in spec ? spec.promptCacheKey : undefined,
     reasoningEffort:
       "reasoningEffort" in spec ? spec.reasoningEffort : undefined,
     maxTokensField: "maxTokensField" in spec ? spec.maxTokensField : undefined
