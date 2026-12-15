@@ -42,6 +42,9 @@ export class ClaudeProvider implements ProviderClient {
   constructor(private config: ClaudeConfig) {
     this.client = new Anthropic({
       apiKey: config.apiKey,
+      // Retry and fallback live in the provider runner, so every attempt can
+      // honor Retry-After and per-key cooldowns.
+      maxRetries: 0,
       fetch: config.fetch,
     });
   }
@@ -52,12 +55,25 @@ export class ClaudeProvider implements ProviderClient {
     options?: StreamOptions,
   ): AsyncGenerator<ProviderEvent> {
     const { system, messages: turns } = translateMessages(messages);
+    // The system prompt and tools form a stable prefix. Anthropic uses an
+    // explicit cache breakpoint; other providers cache prefixes themselves.
+    const systemBlocks = system
+      ? [
+          {
+            type: "text" as const,
+            text: system,
+            cache_control: { type: "ephemeral" as const }
+          }
+        ]
+      : undefined;
+    const requestTools = tools.length > 0 ? cacheTools(tools) : [];
+
     const response = await this.client.messages.create(
       {
         model: this.config.model,
         max_tokens: options?.maxTokens ?? MAX_TOKENS,
-        ...(system ? { system } : {}),
-        ...(tools.length > 0 ? { tools: translateTools(tools) } : {}),
+        ...(systemBlocks ? { system: systemBlocks } : {}),
+        ...(requestTools.length > 0 ? { tools: requestTools } : {}),
         messages: turns,
         stream: true
       },
@@ -294,6 +310,18 @@ export function translateTools(tools: ToolDefinition[]): Anthropic.Tool[] {
     description: tool.description,
     input_schema: tool.parameters,
   }));
+}
+
+// A breakpoint on the last tool caches the system prompt and every tool
+// definition in one prefix.
+function cacheTools(tools: ToolDefinition[]): Anthropic.Tool[] {
+  const translated = translateTools(tools);
+
+  return translated.map((tool, index) =>
+    index === translated.length - 1
+      ? { ...tool, cache_control: { type: "ephemeral" as const } }
+      : tool
+  );
 }
 
 // `reasoning` holds Claude thinking blocks as JSON. A trace from another
