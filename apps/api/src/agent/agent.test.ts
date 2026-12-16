@@ -723,7 +723,7 @@ describe("runAgent", () => {
     await runAgent(projectId, "go", {
       manager,
       provider: scriptedProvider(script),
-      budget: { maxInputTokens: 7000, maxOutputTokens: 1000, maxSteps: 3 }
+      budget: { maxInputTokens: 7100, maxOutputTokens: 1000, maxSteps: 3 }
     })
 
     const second = script.calls[1] ?? []

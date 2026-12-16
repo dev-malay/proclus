@@ -138,8 +138,9 @@ export function historyToFeed(messages: StoredMessage[]): FeedItem[] {
   return items
 }
 
-// Build rows store the prompt and the token totals. Matching by prompt keeps
-// duplicated prompts in order and leaves legacy messages without usage alone.
+// Build rows store the prompt, the token totals, and the failure. Matching by
+// prompt keeps duplicated prompts in order and leaves legacy messages without
+// usage alone.
 export function attachBuildUsage(
   items: FeedItem[],
   builds: BuildSummary[]
@@ -156,12 +157,20 @@ export function attachBuildUsage(
     const build = builds[index]
     if (!build) return item
 
+    const failed = build.status === 'error' || build.status === 'stopped'
+
     return {
       ...item,
       usage: {
         promptTokens: build.promptTokens,
         completionTokens: build.completionTokens
-      }
+      },
+      ...(failed
+        ? {
+            error:
+              build.error ?? 'The build failed. Send another message to retry.'
+          }
+        : {})
     }
   })
 }

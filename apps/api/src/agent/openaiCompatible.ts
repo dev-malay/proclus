@@ -127,6 +127,9 @@ export class OpenAICompatibleProvider implements ProviderClient {
     let usage: Usage | undefined;
     let reasoning = "";
     const partialCalls = new Map<number, PartialToolCall>();
+    const indexById = new Map<string, number>();
+    let nextIndex = 0;
+    let lastIndex: number | undefined;
 
     for await (const chunk of response) {
       if (chunk.usage) usage = translateUsage(chunk.usage as CompatUsage);
@@ -164,9 +167,31 @@ export class OpenAICompatibleProvider implements ProviderClient {
       }
 
       // Tool call arguments arrive as fragments across chunks and are grouped
-      // by their index. Names and ids can be fragmented too.
+      // by their index. Names and ids can be fragmented too. Gemini omits the
+      // OpenAI index field, so fall back to the call id, then to the previous
+      // call for an argument-only continuation.
       for (const fragment of delta.tool_calls ?? []) {
-        const partial = partialCalls.get(fragment.index) ?? {
+        let index: number;
+
+        if (typeof fragment.index === "number") {
+          index = fragment.index;
+          nextIndex = Math.max(nextIndex, index + 1);
+        } else if (fragment.id && indexById.has(fragment.id)) {
+          index = indexById.get(fragment.id) ?? nextIndex;
+        } else if (fragment.id) {
+          index = nextIndex;
+          nextIndex += 1;
+        } else if (lastIndex !== undefined) {
+          index = lastIndex;
+        } else {
+          index = nextIndex;
+          nextIndex += 1;
+        }
+
+        if (fragment.id) indexById.set(fragment.id, index);
+        lastIndex = index;
+
+        const partial = partialCalls.get(index) ?? {
           id: "",
           name: "",
           arguments: "",
@@ -186,7 +211,7 @@ export class OpenAICompatibleProvider implements ProviderClient {
           partial.extraContent = extraContent;
         }
 
-        partialCalls.set(fragment.index, partial);
+        partialCalls.set(index, partial);
       }
 
       if (choice.finish_reason) {

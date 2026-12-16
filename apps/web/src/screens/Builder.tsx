@@ -217,6 +217,7 @@ export function Builder({
           setConnection('idle')
           closeStream()
           void loadPreview()
+          void loadSnapshots()
           break
         }
 
@@ -232,7 +233,7 @@ export function Builder({
           break
       }
     },
-    [closeStream, loadPreview, setWorking]
+    [closeStream, loadPreview, loadSnapshots, setWorking]
   )
 
   const connect = useCallback(() => {

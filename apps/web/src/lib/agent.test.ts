@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   addTool,
   appendText,
+  attachBuildUsage,
   historyToFeed,
   resumeWindow,
   setBuildError,
@@ -10,6 +11,7 @@ import {
   type FeedItem,
   type StoredMessage
 } from './agent'
+import type { BuildSummary } from './api'
 
 describe('historyToFeed', () => {
   test('turns saved turns into prompts, text, and tools', () => {
@@ -124,6 +126,40 @@ describe('historyToFeed', () => {
     ]
 
     expect(historyToFeed(messages)).toEqual([])
+  })
+})
+
+describe('attachBuildUsage', () => {
+  const build: BuildSummary = {
+    id: 'build-1',
+    prompt: 'Build it',
+    status: 'error',
+    finishReason: null,
+    error: 'provider down',
+    promptTokens: 10,
+    completionTokens: 5,
+    createdAt: '2026-12-15T00:00:00.000Z'
+  }
+
+  test('attaches usage and a saved failure to the matching prompt', () => {
+    const items: FeedItem[] = [
+      { key: 'prompt-0', prompt: 'Build it', assistant: [] }
+    ]
+
+    expect(attachBuildUsage(items, [build])[0]).toMatchObject({
+      usage: { promptTokens: 10, completionTokens: 5 },
+      error: 'provider down'
+    })
+  })
+
+  test('does not mark a successful build as failed', () => {
+    const items: FeedItem[] = [
+      { key: 'prompt-0', prompt: 'Build it', assistant: [] }
+    ]
+
+    expect(
+      attachBuildUsage(items, [{ ...build, status: 'done', error: null }])[0]
+    ).not.toHaveProperty('error')
   })
 })
 

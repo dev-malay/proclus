@@ -576,6 +576,71 @@ describe("OpenAI-compatible provider", () => {
     });
   });
 
+  test("captures every Gemini call when the index is omitted", async () => {
+    const first = { google: { thought_signature: "sig-a" } };
+    const second = { google: { thought_signature: "sig-b" } };
+    const { fetch } = sseFetch([
+      chatChunk({
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  id: "call_a",
+                  type: "function",
+                  extra_content: first,
+                  function: { name: "read_file", arguments: '{"path":"a.ts"}' }
+                },
+                {
+                  id: "call_b",
+                  type: "function",
+                  extra_content: second,
+                  function: { name: "read_file", arguments: '{"path":"b.ts"}' }
+                }
+              ]
+            },
+            finish_reason: null
+          }
+        ]
+      }),
+      chatChunk({
+        choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }]
+      }),
+      "data: [DONE]\n\n"
+    ]);
+
+    const provider = new OpenAICompatibleProvider({
+      baseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+      apiKey: "test-key",
+      model: "test-model",
+      fetch
+    });
+
+    const events = await collect(provider.stream(CONTEXT, [READ_TOOL]));
+
+    expect(events.slice(0, 2)).toEqual([
+      {
+        type: "tool_call",
+        call: {
+          id: "call_a",
+          name: "read_file",
+          arguments: { path: "a.ts" },
+          providerData: first
+        }
+      },
+      {
+        type: "tool_call",
+        call: {
+          id: "call_b",
+          name: "read_file",
+          arguments: { path: "b.ts" },
+          providerData: second
+        }
+      }
+    ]);
+  });
+
   test("replays provider data only on the calls that carry it", () => {
     const providerData = {
       google: { thought_signature: "sig-abc" },
