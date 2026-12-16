@@ -1,0 +1,419 @@
+```
+██████╗ ██████╗  ██████╗  ██████╗██╗     ██╗   ██╗███████╗
+██╔══██╗██╔══██╗██╔═══██╗██╔════╝██║     ██║   ██║██╔════╝
+██████╔╝██████╔╝██║   ██║██║     ██║     ██║   ██║███████╗
+██╔═══╝ ██╔══██╗██║   ██║██║     ██║     ██║   ██║╚════██║
+██║     ██║  ██║╚██████╔╝╚██████╗███████╗╚██████╔╝███████║
+╚═╝     ╚═╝  ╚═╝ ╚═════╝  ╚═════╝╚══════╝ ╚═════╝ ╚══════╝
+```
+
+A prompt-to-app builder built with Bun, TypeScript, and Turborepo. Generates React apps in local workspaces with compact project context instead of transcript replay, batched file tools, provider retries with fallback, and TypeScript validation that gates every build before a snapshot is saved.
+
+**Run:** API (`:4000`) · Web (`:5173`) · Preview (one Vite server per project)
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Client
+        WEB["Web App<br/>Vite + React<br/>:5173"]
+    end
+
+    subgraph API
+        HTTP["Elysia HTTP<br/>:4000"]
+        AUTH["Better Auth<br/>email + GitHub"]
+        LIVE["SSE Live Sessions<br/>build events"]
+        PREVIEW["Preview Manager<br/>Vite dev server"]
+    end
+
+    subgraph Agent
+        LOOP["Agent Loop<br/>steps + file tools"]
+        CTX["Compact Context<br/>24k chars"]
+        VALIDATE["Validation<br/>tsc + repairs"]
+    end
+
+    subgraph Providers
+        GEM["Gemini<br/>primary"]
+        GROQ["Groq<br/>fallback"]
+        RETRY["Retry + Cooldown<br/>3 attempts"]
+    end
+
+    subgraph Storage
+        PG[("Postgres<br/>projects · builds<br/>messages · snapshots")]
+        WS[("Workspaces<br/>.proclus/workspaces")]
+        SNAP[("Snapshots<br/>.proclus/snapshots")]
+    end
+
+    WEB --> HTTP
+    HTTP --> AUTH
+    HTTP --> LIVE
+    HTTP --> PREVIEW
+    HTTP --> LOOP
+    LOOP --> CTX
+    LOOP --> VALIDATE
+    LOOP --> RETRY
+    RETRY --> GEM
+    RETRY --> GROQ
+    LOOP --> WS
+    VALIDATE --> WS
+    LOOP --> PG
+    VALIDATE --> SNAP
+    PREVIEW --> WS
+    LIVE --> WEB
+```
+
+---
+
+## Features
+
+### Agent Loop
+- **One Turn, Many Files**: New builds plan and write the app in a single model turn. `write_files` takes up to 8 complete files per call, so a simple app costs 3 to 5 model calls.
+- **Batched Edits**: Edit builds use `edit_files` for up to 12 ordered patches in one call. A file is read again only when it is missing from the context, an edit fails, or validation names it.
+- **Step Budgets**: 8 steps for a new build, 10 for an edit, and 6 for a repair. Every step reports text, tool activity, and usage on the event stream.
+- **One Build Per Project**: A second build request gets `409 build_in_progress` instead of two loops editing the same files.
+- **Run Budget**: 50k input tokens and 12k output tokens per run, with 6k output tokens per step. Simple apps target 20k to 40k input and 8k to 12k output tokens.
+
+### Compact Context
+- **No Transcript Replay**: Each build starts from a 24,000 character picture: project summary, recent requests, current file tree, and the most important files. Failed builds contribute only their error.
+- **File Selection**: Key files such as `src/App.tsx` and `src/index.css` come first, then recently edited files, capped at 3,500 characters each.
+- **Project Summary**: A JSONB summary records description, features, issues, and files, so later builds know what the app does without rereading everything.
+- **Repair Context**: A repair run gets only the errors, the file tree, and the failing files, never the earlier conversation.
+
+### File Tools
+- `list_files`: List project files and folders, omitting generated folders.
+- `read_file`: Read a UTF-8 file with offset and limit.
+- `write_file` and `write_files`: Create or overwrite one file, or up to 8 files per call.
+- `edit_file` and `edit_files`: Replace exact text, with up to 12 ordered edits per call.
+- `delete_file`: Remove a file.
+- Every path resolves through the workspace manager, and every failure returns as a tool result the model can correct.
+
+### Provider Fallback
+- **Chain**: Gemini is the default primary on the free tier. The default fallback is Gemini then Groq, `AGENT_FALLBACKS` overrides the chain, and `none` disables it.
+- **Retries**: 3 attempts per candidate with 1s and 2s backoff. `Retry-After` and Groq retry hints are respected.
+- **Cooldowns**: 429 cools for 60s, 503 for 30s, auth failures for 5 minutes, and missing models for 10 minutes. Short cooldowns are waited out, up to 60s per cooldown and 90s per model call.
+- **Stream Safety**: A silent provider times out after 30s and the next candidate takes over. Partial streams are never retried, so output is not duplicated.
+- **Free Tier Fit**: Groq requests are capped at 8,000 tokens and receive a reduced output budget instead of being skipped.
+- **Thought Signatures**: Gemini thought signatures are captured from tool-call fragments, including streams that omit the OpenAI `index` field, and replayed on later turns.
+
+### Validation
+- **Compile Gate**: The workspace is type-checked after every mutation batch and again after the run. A build is not marked done until validation passes.
+- **Repairs**: A failed validation starts a repair run with two attempts maximum. The repair gets a fresh context with the errors, the file tree, and the failing files.
+- **Failure Visibility**: A build that still fails is saved with its error, and the chat shows that error after a reload.
+- **Provider Outage Recovery**: A build whose files validate is completed with a local recovery summary if the provider fails after a mutation. Database or local errors still fail the build.
+
+### Snapshots + Restore
+- **On Success Only**: A snapshot is created after a build validates, with a manifest of file paths, sizes, and SHA-256 hashes.
+- **History**: `GET /projects/:id/snapshots` returns newest first, and the History tab refreshes when a build finishes.
+- **Restore**: Restoring a snapshot first saves the current files in a safety snapshot.
+- **Retention**: 20 snapshots per project by default, older snapshots are removed.
+
+### Preview
+- **Per-Project Dev Server**: Each project gets a Vite preview server on demand, with template modules linked in.
+- **Idle Shutdown**: A quiet preview stops after 10 minutes so ports do not pile up.
+
+### API
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/config` | Public flags the sign-in screen needs (GitHub enabled) |
+| `GET` | `/health` | Empty `200` |
+| `GET` | `/projects` | List the signed-in user's projects, newest first |
+| `POST` | `/projects` | Create a project and scaffold its workspace |
+| `POST` | `/projects/:id/builds` | Start a build, returns `202` with `buildId` |
+| `GET` | `/projects/:id/events` | SSE stream for the project's live build |
+| `GET` | `/projects/:id/messages` | Stored conversation turns |
+| `GET` | `/projects/:id/builds` | Recent builds with token usage and errors |
+| `GET` | `/projects/:id/snapshots` | Snapshot history, newest first |
+| `POST` | `/projects/:id/snapshots/:snapshotId/restore` | Restore a snapshot, keeping a safety copy |
+| `POST` | `/projects/:id/preview` | Start or reuse the project preview server |
+| `*` | `/api/auth/*` | Better Auth sign-up, sign-in, sign-out, session |
+
+---
+
+## Getting Started
+
+### Prerequisites
+- Bun 1.3 or newer
+- Docker for Postgres. Redis is in the compose file but not used yet.
+- A provider API key. Gemini and Groq both have free tiers.
+
+### Setup
+
+```bash
+bun install
+cp .env.example .env
+docker compose up -d
+bun run --cwd packages/db db:migrate
+bun run dev
+```
+
+The API listens on `:4000` and the web app on `:5173`. Vite prints the web URL on startup.
+
+### Environment
+
+| Variable | Default | Description |
+|---|---|---|
+| `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/proclus` | Postgres connection string |
+| `REDIS_URL` | `redis://localhost:6379` | Reserved for future coordination |
+| `WEB_ORIGIN` | `http://localhost:5173` | Allowed browser origin for CORS and auth |
+| `VITE_API_URL` | `http://localhost:4000` | Web build-time API base URL |
+| `BETTER_AUTH_SECRET` | _(empty)_ | Signing secret for sessions |
+| `BETTER_AUTH_URL` | `http://localhost:4000` | Better Auth base URL |
+| `GITHUB_CLIENT_ID` | _(empty)_ | GitHub OAuth client id, GitHub sign-in is off when unset |
+| `GITHUB_CLIENT_SECRET` | _(empty)_ | GitHub OAuth client secret |
+| `AGENT_PROVIDER` | `gemini` | Primary provider: `deepseek`, `openai`, `claude`, `gemini`, `opencode`, `groq` |
+| `AGENT_MODEL` | provider default | Model override for the primary provider |
+| `AGENT_FALLBACKS` | `gemini, groq` | Fallback chain as `provider` or `provider:model`, `none` disables it |
+| `WORKSPACES_DIR` | `.proclus/workspaces` | Generated app folders, relative paths resolve from the repo root |
+| `WORKSPACE_TEMPLATE_DIR` | `apps/react-template` | Template copied into each new workspace |
+| `SNAPSHOTS_DIR` | `.proclus/snapshots` | Snapshot storage root |
+| `SNAPSHOT_RETENTION_LIMIT` | `20` | Snapshots kept per project |
+| `LIVE_BUILD_TTL_MS` | `60000` | How long a finished build stays on the event stream |
+| `PREVIEW_IDLE_TTL_MS` | `600000` | Idle preview shutdown |
+| `DEEPSEEK_API_KEY` | _(empty)_ | DeepSeek key |
+| `OPENAI_API_KEY` | _(empty)_ | OpenAI key |
+| `ANTHROPIC_API_KEY` | _(empty)_ | Claude key |
+| `GEMINI_API_KEY` | _(empty)_ | Gemini key, extra keys use `GEMINI_API_KEY_2` or a comma list |
+| `OPENCODE_API_KEY` | _(empty)_ | OpenCode gateway key |
+| `GROQ_API_KEY` | _(empty)_ | Groq key |
+| `ADMIN_EMAILS` | _(empty)_ | Reserved for admin access lists |
+
+---
+
+## Project Structure
+
+```
+proclus/
+├── apps/
+│   ├── api/                        # Elysia HTTP API :4000
+│   │   └── src/
+│   │       ├── server.ts           # routes, auth, builds, snapshots, preview
+│   │       ├── auth.ts             # Better Auth email/password + GitHub
+│   │       ├── session.ts          # session lookup from request headers
+│   │       ├── agent/
+│   │       │   ├── agent.ts        # agent loop, prompts, step budgets
+│   │       │   ├── buildRunner.ts  # build lifecycle, validation, snapshots
+│   │       │   ├── context.ts      # compact project context
+│   │       │   ├── fileTools.ts    # list, read, write, edit, delete
+│   │       │   ├── validation.ts   # type check and repair context
+│   │       │   ├── providerRunner.ts # retries, cooldowns, fallback
+│   │       │   ├── providers.ts    # provider catalog
+│   │       │   ├── openaiCompatible.ts # OpenAI-compatible adapter
+│   │       │   ├── claude.ts       # Anthropic adapter
+│   │       │   ├── liveSessions.ts # in-memory build event queues
+│   │       │   ├── sse.ts          # SSE response helper
+│   │       │   ├── summary.ts      # project summary
+│   │       │   ├── transcript.ts   # build and message persistence
+│   │       │   └── workspace.ts    # workspace layout and path safety
+│   │       ├── preview/
+│   │       │   ├── preview.ts      # preview manager with idle shutdown
+│   │       │   └── vite.ts         # Vite server startup
+│   │       └── snapshots/
+│   │           ├── manager.ts      # snapshot creation and history
+│   │           ├── storage.ts      # manifest and file copy
+│   │           ├── restore.ts      # restore with safety snapshot
+│   │           └── history.ts      # public history shape
+│   ├── web/                        # Vite + React builder UI :5173
+│   │   └── src/
+│   │       ├── screens/            # login, signup, projects, builder
+│   │       └── lib/                # API client, feed state, tests
+│   └── react-template/             # Vite + React + TypeScript template
+├── packages/
+│   ├── db/                         # Drizzle schema and migrations
+│   ├── ui/                         # Shared React components
+│   ├── eslint-config/              # Shared ESLint config
+│   └── typescript-config/          # Shared tsconfigs
+├── docker-compose.yml              # Postgres and Redis
+└── turbo.json                      # build, dev, lint, test pipelines
+```
+
+---
+
+## API Documentation
+
+All project routes require a signed-in session cookie. Better Auth mounts at `/api/auth/*`. Sign up with `POST /api/auth/sign-up/email`, or sign in with `POST /api/auth/sign-in/email`, and keep the cookie jar for the examples below.
+
+### `POST /projects`
+
+```bash
+curl -X POST http://localhost:4000/projects \
+  -H 'Content-Type: application/json' \
+  -b cookies.txt \
+  -d '{"name":"Hello world"}'
+```
+
+```json
+{
+  "id": "51ce1622-5583-4d86-a0e4-ee1a12b43781",
+  "name": "Hello world",
+  "createdAt": "2026-12-16T00:00:00.000Z",
+  "updatedAt": "2026-12-16T00:00:00.000Z"
+}
+```
+
+### `POST /projects/:id/builds`
+
+```bash
+curl -X POST http://localhost:4000/projects/$PROJECT_ID/builds \
+  -H 'Content-Type: application/json' \
+  -b cookies.txt \
+  -d '{"prompt":"Build a hello world app with a centered heading"}'
+```
+
+```json
+{
+  "buildId": "1ce598f5-cc3f-451d-be56-61f1b4e9fa2f",
+  "status": "running"
+}
+```
+
+### `GET /projects/:id/events`
+
+```bash
+curl -N http://localhost:4000/projects/$PROJECT_ID/events \
+  -b cookies.txt \
+  -H 'Accept: text/event-stream'
+```
+
+```
+retry: 3000
+
+id: 1
+data: {"type":"text","delta":"Writing the app.","seq":1}
+
+id: 2
+data: {"type":"tool_start","id":"call_1","name":"write_files","target":"2 files","seq":2}
+
+id: 3
+data: {"type":"done","text":"Built the app.","finishReason":"stop","steps":2,"usage":{"promptTokens":5205,"completionTokens":1703,"totalTokens":6908},"seq":3}
+```
+
+### `GET /projects/:id/messages`
+
+```bash
+curl http://localhost:4000/projects/$PROJECT_ID/messages -b cookies.txt
+```
+
+```json
+[
+  {
+    "role": "user",
+    "content": "Build a hello world app with a centered heading"
+  },
+  {
+    "role": "assistant",
+    "content": {
+      "text": "Built the app.",
+      "reasoning": "",
+      "toolCalls": []
+    }
+  }
+]
+```
+
+### `GET /projects/:id/builds`
+
+```bash
+curl http://localhost:4000/projects/$PROJECT_ID/builds -b cookies.txt
+```
+
+```json
+[
+  {
+    "id": "1ce598f5-cc3f-451d-be56-61f1b4e9fa2f",
+    "prompt": "Build a hello world app with a centered heading",
+    "status": "done",
+    "finishReason": "stop",
+    "error": null,
+    "promptTokens": 5205,
+    "completionTokens": 1703,
+    "createdAt": "2026-12-16T00:00:00.000Z"
+  }
+]
+```
+
+### `GET /projects/:id/snapshots`
+
+```bash
+curl http://localhost:4000/projects/$PROJECT_ID/snapshots -b cookies.txt
+```
+
+```json
+[
+  {
+    "id": "81444f10-1738-498d-9ba4-eaa796fac0e4",
+    "buildId": "1ce598f5-cc3f-451d-be56-61f1b4e9fa2f",
+    "label": "Build a hello world app with a centered heading",
+    "fileCount": 8,
+    "sizeBytes": 6177,
+    "createdAt": "2026-12-16T00:00:00.000Z",
+    "restoredAt": null
+  }
+]
+```
+
+### `POST /projects/:id/snapshots/:snapshotId/restore`
+
+```bash
+curl -X POST http://localhost:4000/projects/$PROJECT_ID/snapshots/$SNAPSHOT_ID/restore \
+  -b cookies.txt
+```
+
+```json
+{
+  "snapshot": {
+    "id": "81444f10-1738-498d-9ba4-eaa796fac0e4",
+    "buildId": "1ce598f5-cc3f-451d-be56-61f1b4e9fa2f",
+    "label": "Build a hello world app with a centered heading",
+    "fileCount": 8,
+    "sizeBytes": 6177,
+    "createdAt": "2026-12-16T00:00:00.000Z",
+    "restoredAt": "2026-12-16T00:05:00.000Z"
+  },
+  "safetySnapshot": {
+    "id": "b2b1d7aa-9c1e-4a6e-b8f3-0f3f8f0c9a21",
+    "buildId": null,
+    "label": "Before restore",
+    "fileCount": 8,
+    "sizeBytes": 6180,
+    "createdAt": "2026-12-16T00:05:00.000Z",
+    "restoredAt": null
+  }
+}
+```
+
+### `POST /projects/:id/preview`
+
+```bash
+curl -X POST http://localhost:4000/projects/$PROJECT_ID/preview -b cookies.txt
+```
+
+```json
+{
+  "url": "http://127.0.0.1:5174"
+}
+```
+
+---
+
+## Write Lifecycle
+
+```
+prompt → create build → load compact context → model turn
+       → file tools → validate → repair (max 2) → done → snapshot
+                      ↘ validation still fails → error (no snapshot)
+```
+
+- **New build**: 8 steps, plan and write the app in one turn.
+- **Edit build**: 10 steps, batched patches, validation after each batch.
+- **Repair**: 6 steps, fresh context with only the errors, the file tree, and the failing files.
+- **Recovery**: A build whose files validate is completed with a local summary if the provider fails after a mutation. Database or local errors still fail the build.
+- **Snapshots**: Only successful builds create one. History shows the label, file count, size, and restore time.
+- **Live stream**: Events stay in memory for `LIVE_BUILD_TTL_MS`, so a reload can resume with `after` or `Last-Event-ID`.
+
+---
+
+## License
+
+MIT
