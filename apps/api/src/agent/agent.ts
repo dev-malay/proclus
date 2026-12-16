@@ -21,7 +21,7 @@ import { workspaces, WorkspaceManager } from "./workspace";
 const DEFAULT_MAX_INPUT_TOKENS = 50_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 12_000;
 const NEW_BUILD_STEPS = 8;
-const EDIT_BUILD_STEPS = 6;
+const EDIT_BUILD_STEPS = 10;
 const MAX_OUTPUT_TOKENS_PER_STEP = 6_000;
 const MAX_TOOL_RESULT_CHARS = 16_000;
 const MAX_COMPACT_RESULT_CHARS = 2_000;
@@ -79,7 +79,9 @@ const NEW_PROJECT_RULES = `This is a new app. Work in this order:
 
 For a minimal app, strongly prefer src/App.tsx, src/index.css, and src/types.ts. Split into components only when the app genuinely needs it.`;
 
-const EDIT_PROJECT_RULES = `This is an existing app. Reuse the files already shown in the project context. Use edit_files for several small patches or write_files for several full files. Do not make one tool call per file when a batch call can do the same work.`;
+const EDIT_PROJECT_RULES = `This is an existing app. Reuse the files already shown in the project context. Use edit_files for several small patches or write_files for several full files. Do not make one tool call per file when a batch call can do the same work.
+
+For a small change, make all edits in one edit_files call. Do not read a file again after a successful edit. Read only when the file is missing from the context, an edit fails, or validation names the file. If validation reports errors, fix every named error in the next tool call, then reply with the summary.`;
 
 function buildSystemPrompt(mode: BuildMode, context?: string): string {
   const rules = mode === "new" ? NEW_PROJECT_RULES : EDIT_PROJECT_RULES;

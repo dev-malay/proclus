@@ -24,6 +24,7 @@ export type BuildSummary = {
   prompt: string
   status: 'running' | 'done' | 'error' | 'stopped'
   finishReason: string | null
+  error: string | null
   promptTokens: number
   completionTokens: number
   createdAt: string

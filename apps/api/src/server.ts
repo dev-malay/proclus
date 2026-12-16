@@ -266,6 +266,7 @@ export const app = new Elysia()
           prompt: agentBuild.prompt,
           status: agentBuild.status,
           finishReason: agentBuild.finishReason,
+          error: agentBuild.error,
           promptTokens: agentBuild.promptTokens,
           completionTokens: agentBuild.completionTokens,
           createdAt: agentBuild.createdAt

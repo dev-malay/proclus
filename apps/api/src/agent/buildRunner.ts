@@ -55,7 +55,7 @@ export type TrackedBuildOptions = Omit<
 const SNAPSHOT_LABEL_MAX = 120
 const SUMMARY_FILES_MAX = 100
 const MAX_REPAIR_ATTEMPTS = 2
-const REPAIR_MAX_STEPS = 4
+const REPAIR_MAX_STEPS = 6
 // Tool results report each successful write on its own line. A batch can hold
 // both successes and failures, so the overall ok flag is not enough.
 const CHANGED_FILE = /^(wrote|replaced|deleted)\b/m
