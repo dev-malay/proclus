@@ -4,6 +4,8 @@ import {
   ArrowUp,
   Check,
   CircleAlert,
+  Code2,
+  Download,
   ExternalLink,
   FilePlus2,
   FileText,
@@ -20,9 +22,14 @@ import {
 import {
   API,
   authed,
+  codeDownloadUrl,
   listBuilds,
+  listCodeFiles,
   listSnapshots,
   postJSON,
+  readCodeFile,
+  type CodeFile,
+  type CodeFileContent,
   type Project,
   type Snapshot
 } from '@/lib/api'
@@ -69,15 +76,25 @@ export function Builder({
   const [connection, setConnection] = useState<'idle' | 'live' | 'lost'>('idle')
   const [preview, setPreview] = useState<PreviewState>({ status: 'starting', url: null })
   const [previewKey, setPreviewKey] = useState(0)
-  const [pane, setPane] = useState<'preview' | 'history'>('preview')
+  const [pane, setPane] = useState<'preview' | 'code' | 'history'>('preview')
   const [snapshots, setSnapshots] = useState<Snapshot[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState<string | null>(null)
+  const [codeFiles, setCodeFiles] = useState<CodeFile[]>([])
+  const [codeLoading, setCodeLoading] = useState(false)
+  const [codeError, setCodeError] = useState<string | null>(null)
+  const [selectedCodePath, setSelectedCodePath] = useState<string | null>(null)
+  const [codeFile, setCodeFile] = useState<CodeFileContent | null>(null)
+  const [codeFileLoading, setCodeFileLoading] = useState(false)
+  const [codeFileError, setCodeFileError] = useState<string | null>(null)
 
   const workingRef = useRef(false)
   const sourceRef = useRef<EventSource | null>(null)
   const previewRequestRef = useRef(0)
   const historyRequestRef = useRef(0)
+  const codeListRequestRef = useRef(0)
+  const codeFileRequestRef = useRef(0)
+  const selectedCodeRef = useRef<string | null>(null)
   const skipRef = useRef<{ textLength: number; toolIds: Set<string> } | null>(null)
   const sendingRef = useRef(false)
   const startedRef = useRef(false)
@@ -168,6 +185,83 @@ export function Builder({
     }
   }, [project.id])
 
+  // Load one workspace file. A newer request wins.
+  const loadCodeFile = useCallback(
+    async (path: string) => {
+      const request = codeFileRequestRef.current + 1
+      codeFileRequestRef.current = request
+      setCodeFileLoading(true)
+      setCodeFileError(null)
+
+      try {
+        const file = await readCodeFile(project.id, path)
+        if (codeFileRequestRef.current !== request) return
+        setCodeFile(file)
+      } catch (error) {
+        if (codeFileRequestRef.current !== request) return
+        setCodeFile(null)
+        setCodeFileError(
+          error instanceof Error ? error.message : 'Could not load this file.'
+        )
+      } finally {
+        if (codeFileRequestRef.current === request) setCodeFileLoading(false)
+      }
+    },
+    [project.id]
+  )
+
+  // Load the current file list after a build or when the code pane opens.
+  // Keep the selected file when it still exists, otherwise pick a key file.
+  const loadCodeFiles = useCallback(
+    async (preferredPath?: string) => {
+      const request = codeListRequestRef.current + 1
+      codeListRequestRef.current = request
+      setCodeLoading(true)
+      setCodeError(null)
+
+      try {
+        const files = await listCodeFiles(project.id)
+        if (codeListRequestRef.current !== request) return
+        setCodeFiles(files)
+
+        const current = preferredPath ?? selectedCodeRef.current
+        const next =
+          current && files.some((file) => file.path === current)
+            ? current
+            : defaultCodePath(files)
+
+        selectedCodeRef.current = next
+        setSelectedCodePath(next)
+
+        if (next) {
+          void loadCodeFile(next)
+        } else {
+          codeFileRequestRef.current += 1
+          setCodeFile(null)
+          setCodeFileLoading(false)
+          setCodeFileError(null)
+        }
+      } catch (error) {
+        if (codeListRequestRef.current !== request) return
+        setCodeError(
+          error instanceof Error ? error.message : 'Could not load project files.'
+        )
+      } finally {
+        if (codeListRequestRef.current === request) setCodeLoading(false)
+      }
+    },
+    [loadCodeFile, project.id]
+  )
+
+  const selectCodeFile = useCallback(
+    (path: string) => {
+      selectedCodeRef.current = path
+      setSelectedCodePath(path)
+      void loadCodeFile(path)
+    },
+    [loadCodeFile]
+  )
+
   const onStreamEvent = useCallback(
     (event: BuildEvent) => {
       switch (event.type) {
@@ -218,6 +312,7 @@ export function Builder({
           closeStream()
           void loadPreview()
           void loadSnapshots()
+          void loadCodeFiles()
           break
         }
 
@@ -226,6 +321,8 @@ export function Builder({
           setWorking(false)
           setConnection('idle')
           closeStream()
+          void loadSnapshots()
+          void loadCodeFiles()
           break
 
         case 'reasoning':
@@ -233,7 +330,7 @@ export function Builder({
           break
       }
     },
-    [closeStream, loadPreview, loadSnapshots, setWorking]
+    [closeStream, loadCodeFiles, loadPreview, loadSnapshots, setWorking]
   )
 
   const connect = useCallback(() => {
@@ -358,7 +455,17 @@ export function Builder({
       setSnapshots([])
       setHistoryLoading(false)
       setHistoryError(null)
+      setCodeFiles([])
+      setCodeLoading(false)
+      setCodeError(null)
+      setSelectedCodePath(null)
+      setCodeFile(null)
+      setCodeFileLoading(false)
+      setCodeFileError(null)
+      selectedCodeRef.current = null
       historyRequestRef.current += 1
+      codeListRequestRef.current += 1
+      codeFileRequestRef.current += 1
       skipRef.current = null
       closeStream()
     })
@@ -399,6 +506,8 @@ export function Builder({
 
     return () => {
       alive = false
+      codeListRequestRef.current += 1
+      codeFileRequestRef.current += 1
       closeStream()
     }
   }, [closeStream, connect, firstPrompt, project.id, setWorking, startBuild])
@@ -461,6 +570,11 @@ export function Builder({
   function openHistory() {
     setPane('history')
     void loadSnapshots()
+  }
+
+  function openCode() {
+    setPane('code')
+    void loadCodeFiles()
   }
 
   const state = loading
@@ -642,6 +756,24 @@ export function Builder({
               </button>
               <button
                 type="button"
+                onClick={openCode}
+                aria-pressed={pane === 'code'}
+                className={`flex h-8 items-center gap-2 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  pane === 'code'
+                    ? 'bg-accent text-foreground'
+                    : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+                }`}
+              >
+                <Code2 className="size-3.5" />
+                <span>Code</span>
+                {codeFiles.length > 0 ? (
+                  <span className="rounded-full border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                    {codeFiles.length}
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
                 onClick={openHistory}
                 aria-pressed={pane === 'history'}
                 className={`flex h-8 items-center gap-2 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
@@ -689,6 +821,37 @@ export function Builder({
                       className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
                     >
                       <ExternalLink className="size-4" />
+                    </button>
+                  )}
+                </>
+              ) : pane === 'code' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void loadCodeFiles()}
+                    disabled={codeLoading}
+                    aria-label="Refresh project code"
+                    className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+                  >
+                    <RotateCw className={`size-4 ${codeLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                  {codeFiles.length > 0 ? (
+                    <a
+                      href={codeDownloadUrl(project.id)}
+                      download
+                      aria-label="Download project source"
+                      className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <Download className="size-4" />
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled
+                      aria-label="Download project source"
+                      className="grid size-8 place-items-center rounded-md transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+                    >
+                      <Download className="size-4" />
                     </button>
                   )}
                 </>
@@ -760,6 +923,18 @@ export function Builder({
                 </>
               )}
             </div>
+          ) : pane === 'code' ? (
+            <CodeBrowser
+              files={codeFiles}
+              loading={codeLoading}
+              error={codeError}
+              selectedPath={selectedCodePath}
+              file={codeFile}
+              fileLoading={codeFileLoading}
+              fileError={codeFileError}
+              onSelect={selectCodeFile}
+              onRetry={() => void loadCodeFiles()}
+            />
           ) : (
             <SnapshotHistory
               snapshots={snapshots}
@@ -874,6 +1049,237 @@ function ToolIcon({ name }: { name: string }) {
   }
 }
 
+type CodeRow =
+  | { kind: 'dir'; key: string; label: string; depth: number }
+  | {
+      kind: 'file'
+      key: string
+      label: string
+      path: string
+      size: number
+      depth: number
+    }
+
+const DEFAULT_CODE_PATHS = [
+  'src/App.tsx',
+  'src/index.css',
+  'src/main.tsx',
+  'index.html'
+]
+
+function defaultCodePath(files: CodeFile[]): string | null {
+  for (const path of DEFAULT_CODE_PATHS) {
+    if (files.some((file) => file.path === path)) return path
+  }
+
+  return files[0]?.path ?? null
+}
+
+function buildCodeRows(files: CodeFile[]): CodeRow[] {
+  const rows: CodeRow[] = []
+  const seenDirs = new Set<string>()
+
+  for (const file of files) {
+    const segments = file.path.split('/')
+
+    for (let index = 0; index < segments.length - 1; index += 1) {
+      const dirPath = segments.slice(0, index + 1).join('/')
+      if (seenDirs.has(dirPath)) continue
+      seenDirs.add(dirPath)
+      rows.push({
+        kind: 'dir',
+        key: `dir:${dirPath}`,
+        label: segments[index] ?? dirPath,
+        depth: index
+      })
+    }
+
+    rows.push({
+      kind: 'file',
+      key: `file:${file.path}`,
+      label: segments[segments.length - 1] ?? file.path,
+      path: file.path,
+      size: file.size,
+      depth: segments.length - 1
+    })
+  }
+
+  return rows
+}
+
+function CodeBrowser({
+  files,
+  loading,
+  error,
+  selectedPath,
+  file,
+  fileLoading,
+  fileError,
+  onSelect,
+  onRetry
+}: {
+  files: CodeFile[]
+  loading: boolean
+  error: string | null
+  selectedPath: string | null
+  file: CodeFileContent | null
+  fileLoading: boolean
+  fileError: string | null
+  onSelect: (path: string) => void
+  onRetry: () => void
+}) {
+  if (loading && files.length === 0) {
+    return (
+      <div className="grid flex-1 place-items-center bg-background px-6 text-center">
+        <div>
+          <LoaderCircle className="mx-auto size-5 animate-spin text-brand" />
+          <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-brand uppercase">
+            Loading
+          </p>
+          <p className="mt-2 text-sm text-muted-foreground">
+            Reading the workspace files.
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  if (error) {
+    return (
+      <div className="grid flex-1 place-items-center bg-background px-6 text-center">
+        <div>
+          <CircleAlert className="mx-auto size-5 text-destructive" />
+          <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-destructive uppercase">
+            Unavailable
+          </p>
+          <p className="mt-2 max-w-[280px] text-sm leading-relaxed text-muted-foreground">
+            {error}
+          </p>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="mt-4 rounded-md border border-input bg-card px-3 py-1.5 text-xs font-medium transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Try again
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  if (files.length === 0) {
+    return (
+      <div className="grid flex-1 place-items-center bg-background px-6 text-center">
+        <div>
+          <Code2 className="mx-auto size-5 text-muted-foreground" />
+          <p className="mt-3 font-mono text-[11px] tracking-[0.18em] text-muted-foreground uppercase">
+            No files
+          </p>
+          <p className="mt-2 max-w-[280px] text-sm leading-relaxed text-muted-foreground">
+            Project files will appear here after the first build.
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  const rows = buildCodeRows(files)
+
+  return (
+    <div className="flex min-h-0 flex-1 bg-background">
+      <aside className="min-h-0 w-52 shrink-0 overflow-y-auto border-r border-border bg-card/40 p-1.5">
+        <div className="space-y-0.5">
+          {rows.map((row) =>
+            row.kind === 'dir' ? (
+              <div
+                key={row.key}
+                title={row.label}
+                className="flex h-7 items-center gap-1.5 rounded-md pr-2 font-mono text-[11px] text-muted-foreground"
+                style={{ paddingLeft: `${row.depth * 12 + 8}px` }}
+              >
+                <FolderOpen className="size-3.5 shrink-0" />
+                <span className="truncate">{row.label}</span>
+              </div>
+            ) : (
+              <button
+                key={row.key}
+                type="button"
+                onClick={() => onSelect(row.path)}
+                aria-pressed={selectedPath === row.path}
+                title={row.path}
+                className={`flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-left font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  selectedPath === row.path
+                    ? 'bg-accent text-foreground'
+                    : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                }`}
+                style={{ paddingLeft: `${row.depth * 12 + 8}px` }}
+              >
+                <FileText className="size-3.5 shrink-0" />
+                <span className="truncate">{row.label}</span>
+              </button>
+            )
+          )}
+        </div>
+      </aside>
+
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-3 font-mono text-[11px] text-muted-foreground">
+          <span className="truncate text-foreground/80">
+            {selectedPath ?? 'No file selected'}
+          </span>
+          {file ? (
+            <span className="ml-auto shrink-0">{formatBytes(file.size)}</span>
+          ) : null}
+        </div>
+
+        <div className="relative min-h-0 flex-1 overflow-auto">
+          {fileLoading ? (
+            <div className="grid h-full place-items-center px-6 text-center">
+              <div>
+                <LoaderCircle className="mx-auto size-5 animate-spin text-brand" />
+                <p className="mt-2 text-sm text-muted-foreground">
+                  Loading file.
+                </p>
+              </div>
+            </div>
+          ) : fileError ? (
+            <div className="grid h-full place-items-center px-6 text-center">
+              <div>
+                <CircleAlert className="mx-auto size-5 text-destructive" />
+                <p className="mt-2 max-w-[280px] text-sm leading-relaxed text-muted-foreground">
+                  {fileError}
+                </p>
+                {selectedPath ? (
+                  <button
+                    type="button"
+                    onClick={() => onSelect(selectedPath)}
+                    className="mt-4 rounded-md border border-input bg-card px-3 py-1.5 text-xs font-medium transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    Try again
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : file ? (
+            <pre
+              className="w-max min-w-full p-4 font-mono text-xs leading-5 whitespace-pre text-foreground/90"
+              style={{ tabSize: 2 }}
+            >
+              {file.content}
+            </pre>
+          ) : (
+            <div className="grid h-full place-items-center px-6 text-center">
+              <p className="text-sm text-muted-foreground">
+                Select a file to view its source.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function SnapshotHistory({
   snapshots,
   loading,
@@ -933,7 +1339,8 @@ function SnapshotHistory({
             No snapshots
           </p>
           <p className="mt-2 max-w-[280px] text-sm leading-relaxed text-muted-foreground">
-            A snapshot is saved after each successful build.
+            Snapshots are saved whenever a build changes project files, including
+            partial edits from failed or stopped builds.
           </p>
         </div>
       </div>

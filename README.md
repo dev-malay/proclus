@@ -7,7 +7,7 @@
 ╚═╝     ╚═╝  ╚═╝ ╚═════╝  ╚═════╝╚══════╝ ╚═════╝ ╚══════╝
 ```
 
-A prompt-to-app builder built with Bun, TypeScript, and Turborepo. Generates React apps in local workspaces with compact project context instead of transcript replay, batched file tools, provider retries with fallback, and TypeScript validation that gates every build before a snapshot is saved.
+A prompt-to-app builder built with Bun, TypeScript, and Turborepo. Generates React apps in local workspaces with compact project context instead of transcript replay, batched file tools, provider retries with fallback, TypeScript validation that gates every build before it is marked done, a code viewer with source downloads, and snapshots for successful and partial edits.
 
 **Run:** API (`:4000`) · Web (`:5173`) · Preview proxy (`/projects/:id/preview/`) · Deploy: Render single Docker service
 
@@ -98,7 +98,7 @@ flowchart LR
 - **Cooldowns**: 429 cools for 60s, 503 for 30s, auth failures for 5 minutes, and missing models for 10 minutes. Short cooldowns are waited out, up to 60s per cooldown and 90s per model call.
 - **Stream Safety**: A silent provider times out after 30s and the next candidate takes over. Partial streams are never retried, so output is not duplicated.
 - **Free Tier Fit**: Groq requests are capped at 8,000 tokens and receive a reduced output budget instead of being skipped.
-- **Thought Signatures**: Gemini thought signatures are captured from tool-call fragments, including streams that omit the OpenAI `index` field, and replayed on later turns.
+- **Thought Signatures**: Gemini thought signatures are captured from tool-call fragments, including streams that omit the OpenAI `index` field, and replayed on later turns. When a replayed tool turn has no signature on its first call, such as mixed-provider history, the request uses Gemini's `skip_thought_signature_validator` placeholder instead of failing with a 400.
 
 ### Validation
 - **Compile Gate**: The workspace is type-checked after every mutation batch and again after the run. A build is not marked done until validation passes.
@@ -106,9 +106,14 @@ flowchart LR
 - **Failure Visibility**: A build that still fails is saved with its error, and the chat shows that error after a reload.
 - **Provider Outage Recovery**: A build whose files validate is completed with a local recovery summary if the provider fails after a mutation. Database or local errors still fail the build.
 
+### Code Viewer + Download
+- **Current Workspace**: The Code tab lists the project's current workspace files, hydrating from the latest snapshot when the workspace is missing, and opens key files first (`src/App.tsx`, `src/index.css`, `src/main.tsx`, `index.html`).
+- **Safe Reads**: `GET /projects/:id/code/file?path=...` returns UTF-8 text up to 256 KB and rejects symlinks, path traversal, ignored files, and binary or oversized content.
+- **Source Download**: `GET /projects/:id/code/download` returns a zip archive of up to 1,000 source files and 10 MB, with generated and secret files omitted.
+
 ### Snapshots + Restore
-- **On Success Only**: A snapshot is created after a build validates, with a manifest of file paths, sizes, and SHA-256 hashes.
-- **History**: `GET /projects/:id/snapshots` returns newest first, and the History tab refreshes when a build finishes.
+- **When Snapshots Save**: A snapshot is created after a build validates, with a manifest of file paths, sizes, and SHA-256 hashes. Failed and stopped builds that changed workspace files also save a partial snapshot labeled `Incomplete build: <prompt>` or `Stopped build: <prompt>`, and a snapshot failure never hides the build error.
+- **History**: `GET /projects/:id/snapshots` returns newest first, and the History tab refreshes when a build finishes or fails.
 - **Restore**: Restoring a snapshot first saves the current files in a safety snapshot.
 - **Retention**: 20 snapshots per project by default, older snapshots are removed.
 - **Persistent Storage**: `SNAPSHOT_STORAGE=postgres` keeps snapshot files in Postgres, and a missing workspace is hydrated from the latest snapshot after an ephemeral restart.
@@ -137,6 +142,9 @@ flowchart LR
 | `GET` | `/projects/:id/builds` | Recent builds with token usage and errors |
 | `GET` | `/projects/:id/snapshots` | Snapshot history, newest first |
 | `POST` | `/projects/:id/snapshots/:snapshotId/restore` | Restore a snapshot, keeping a safety copy |
+| `GET` | `/projects/:id/code` | List the current workspace source files |
+| `GET` | `/projects/:id/code/file?path=...` | Read one UTF-8 source file, 256 KB max |
+| `GET` | `/projects/:id/code/download` | Download the current workspace source as a zip |
 | `POST` | `/projects/:id/preview` | Start or reuse the project preview server |
 | `GET` | `/projects/:id/preview` | Redirect to the project preview base path |
 | `GET` | `/projects/:id/preview/*` | Authenticated proxy to the project preview server |
@@ -211,7 +219,7 @@ The repository deploys as one Render Web Service built from the `Dockerfile`. Th
 4. Set `DATABASE_URL`, `GEMINI_API_KEY`, and `GROQ_API_KEY`. Render generates `BETTER_AUTH_SECRET`.
 5. Deploy. The container runs `bun run --cwd packages/db db:migrate` before starting the API, and Render checks `/health`.
 
-`render.yaml` configures the free plan and `SNAPSHOT_STORAGE=postgres`. Snapshot files persist in the `project_snapshot_file` table, and a missing workspace is restored from the latest snapshot on demand. Builds that were running before a restart are marked failed on startup.
+`render.yaml` configures the free plan and `SNAPSHOT_STORAGE=postgres`. Snapshot files persist in the `project_snapshot_file` table, and a missing workspace is restored from the latest snapshot on demand, including when the Code tab or a source download requests files. Builds that were running before a restart are marked failed on startup.
 
 ### Docker
 
@@ -244,6 +252,7 @@ proclus/
 │   ├── api/                        # Elysia HTTP API :4000
 │   │   └── src/
 │   │       ├── server.ts           # routes, auth, builds, snapshots, preview proxy
+│   │       ├── code.ts             # workspace listing, safe file reads, source zip
 │   │       ├── web.ts              # built web static serving and SPA fallback
 │   │       ├── auth.ts             # Better Auth email/password + GitHub
 │   │       ├── session.ts          # session lookup from request headers
@@ -444,6 +453,54 @@ curl -X POST http://localhost:4000/projects/$PROJECT_ID/snapshots/$SNAPSHOT_ID/r
 }
 ```
 
+### `GET /projects/:id/code`
+
+```bash
+curl http://localhost:4000/projects/$PROJECT_ID/code -b cookies.txt
+```
+
+```json
+{
+  "files": [
+    {
+      "path": "index.html",
+      "size": 318
+    },
+    {
+      "path": "src/App.tsx",
+      "size": 1240
+    }
+  ]
+}
+```
+
+### `GET /projects/:id/code/file?path=...`
+
+```bash
+curl "http://localhost:4000/projects/$PROJECT_ID/code/file?path=src%2FApp.tsx" \
+  -b cookies.txt
+```
+
+```json
+{
+  "path": "src/App.tsx",
+  "size": 1240,
+  "content": "export default function App() { ... }\n"
+}
+```
+
+Reads are capped at 256 KB. Binary files, invalid UTF-8, symlinks, traversal paths, and ignored entries return an error.
+
+### `GET /projects/:id/code/download`
+
+```bash
+curl -L http://localhost:4000/projects/$PROJECT_ID/code/download \
+  -b cookies.txt \
+  -o project.zip
+```
+
+Returns `application/zip` with `Content-Disposition: attachment; filename="proclus-51ce1622.zip"` and the current workspace source files. Ignored folders such as `node_modules`, `dist`, `.git`, and `.env` are omitted. Archives are capped at 1,000 files and 10 MB.
+
 ### `POST /projects/:id/preview`
 
 ```bash
@@ -465,14 +522,16 @@ Open the returned URL with the session cookie. `GET /projects/:id/preview/*` pro
 ```
 prompt → create build → load compact context → model turn
        → file tools → validate → repair (max 2) → done → snapshot
-                      ↘ validation still fails → error (no snapshot)
+                      ↘ validation fails or stopped
+                        → error or stopped → partial snapshot if files changed
 ```
 
 - **New build**: 8 steps, plan and write the app in one turn.
 - **Edit build**: 10 steps, batched patches, validation after each batch.
 - **Repair**: 6 steps, fresh context with only the errors, the file tree, and the failing files.
 - **Recovery**: A build whose files validate is completed with a local summary if the provider fails after a mutation. Database or local errors still fail the build.
-- **Snapshots**: Only successful builds create one. History shows the label, file count, size, and restore time.
+- **Snapshots**: Successful builds create a snapshot. Failed and stopped builds that changed workspace files also save a partial snapshot with an `Incomplete build:` or `Stopped build:` label; a snapshot failure never hides the build error. History shows the label, file count, size, and restore time.
+- **Code access**: The Code tab lists and reads the current workspace files, and its download action serves a zip of the source. Both hydrate a missing workspace from the latest snapshot first.
 - **Persistence**: Snapshots stay on local disk by default and move to Postgres with `SNAPSHOT_STORAGE=postgres`. Missing workspaces hydrate from the latest snapshot after a restart.
 - **Live stream**: Events stay in memory for `LIVE_BUILD_TTL_MS`, so a reload can resume with `after` or `Last-Event-ID`.
 

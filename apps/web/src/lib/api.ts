@@ -73,3 +73,67 @@ export async function listSnapshots(projectId: string): Promise<Snapshot[]> {
 
 }
 
+export type CodeFile = { path: string; size: number }
+
+export type CodeFileContent = { path: string; size: number; content: string }
+
+export class CodeRequestError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'CodeRequestError'
+    this.status = status
+  }
+}
+
+async function codeRequest<T>(path: string): Promise<T> {
+  let res: Response
+
+  try {
+    res = await fetch(`${API}${path}`, {
+      credentials: 'include',
+      cache: 'no-store'
+    })
+  } catch {
+    throw new CodeRequestError(
+      0,
+      'Could not reach the server. Check your connection and try again.'
+    )
+  }
+
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { message?: string } | null
+    throw new CodeRequestError(res.status, body?.message || codeFailure(res.status))
+  }
+
+  try {
+    return (await res.json()) as T
+  } catch {
+    throw new CodeRequestError(res.status, 'The server sent an invalid code response.')
+  }
+}
+
+function codeFailure(status: number) {
+  if (status === 401) return 'Your session ended. Sign in again to view the code.'
+  if (status === 404) return 'This project or file is no longer available.'
+  return 'Could not load the project code. Try again.'
+}
+
+// Current workspace files for the code pane.
+export async function listCodeFiles(projectId: string): Promise<CodeFile[]> {
+  const data = await codeRequest<{ files?: CodeFile[] }>(`/projects/${projectId}/code`)
+  return Array.isArray(data.files) ? data.files : []
+}
+
+// One utf-8 workspace file.
+export function readCodeFile(projectId: string, path: string): Promise<CodeFileContent> {
+  const query = new URLSearchParams({ path }).toString()
+  return codeRequest<CodeFileContent>(`/projects/${projectId}/code/file?${query}`)
+}
+
+// Authenticated source zip download URL.
+export function codeDownloadUrl(projectId: string): string {
+  return `${API}/projects/${projectId}/code/download`
+}
+

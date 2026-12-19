@@ -5,6 +5,7 @@ import { agentBuild, db, project } from "@repo/db";
 import { auth, githubEnabled, WEB_ORIGIN } from "./auth";
 import { AgentBusyError } from "./agent/agent";
 import { startTrackedBuild } from "./agent/buildRunner";
+import { CodeError, projectCode } from "./code";
 import {
   closeLive,
   createEventQueue,
@@ -400,6 +401,79 @@ export const app = new Elysia()
       }
     }
   )
+  // Current workspace files for the builder code pane.
+  .get("/projects/:id/code", async ({ params, request, set }) => {
+    const session = await getSession(request.headers)
+
+    if (!session) {
+      set.status = 401
+      return { error: "unauthorized" }
+    }
+
+    if (!(await ownsProject(session.user.id, params.id))) {
+      set.status = 404
+      return { error: "project_not_found" }
+    }
+
+    try {
+      const files = await projectCode.listFiles(params.id)
+      return noStoreJson({ files })
+    } catch (error) {
+      return handleCodeError(error, set, "code listing failed")
+    }
+  })
+  // One utf-8 source file from the current workspace.
+  .get("/projects/:id/code/file", async ({ params, request, set }) => {
+    const session = await getSession(request.headers)
+
+    if (!session) {
+      set.status = 401
+      return { error: "unauthorized" }
+    }
+
+    if (!(await ownsProject(session.user.id, params.id))) {
+      set.status = 404
+      return { error: "project_not_found" }
+    }
+
+    const url = new URL(request.url)
+    const requestedPath = url.searchParams.get("path") ?? ""
+
+    try {
+      const file = await projectCode.readFile(params.id, requestedPath)
+      return noStoreJson(file)
+    } catch (error) {
+      return handleCodeError(error, set, "code file read failed")
+    }
+  })
+  // Zip archive of the current workspace source files.
+  .get("/projects/:id/code/download", async ({ params, request, set }) => {
+    const session = await getSession(request.headers)
+
+    if (!session) {
+      set.status = 401
+      return { error: "unauthorized" }
+    }
+
+    if (!(await ownsProject(session.user.id, params.id))) {
+      set.status = 404
+      return { error: "project_not_found" }
+    }
+
+    try {
+      const archive = await projectCode.archive(params.id)
+      return new Response(archive.bytes, {
+        headers: {
+          "Content-Type": "application/zip",
+          "Content-Disposition": `attachment; filename="${archive.filename}"`,
+          "Content-Length": String(archive.bytes.byteLength),
+          "Cache-Control": "no-store"
+        }
+      })
+    } catch (error) {
+      return handleCodeError(error, set, "code archive failed")
+    }
+  })
   // Start the project's local dev server, or return the one already running.
   .post("/projects/:id/preview", async ({ params, request, set }) => {
     const session = await getSession(request.headers);
@@ -482,6 +556,30 @@ function readAfter(request: Request): number | undefined {
 
   const value = Number(raw);
   return Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function noStoreJson(data: unknown): Response {
+  return new Response(JSON.stringify(data), {
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    }
+  });
+}
+
+function handleCodeError(
+  error: unknown,
+  set: { status?: number | string },
+  context: string
+): { error: string; message?: string } {
+  if (error instanceof CodeError) {
+    set.status = error.status;
+    return { error: error.code, message: error.message };
+  }
+
+  console.error(context, error);
+  set.status = 500;
+  return { error: "code_failed" };
 }
 
 function safeMessage(error: unknown): string {
