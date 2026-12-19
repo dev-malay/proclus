@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { AgentBusyError, AgentRunner, type AgentEvent } from "./agent"
 import {
+  partialSnapshotLabel,
   runTrackedBuild,
   snapshotLabel,
   startTrackedBuild
@@ -926,7 +927,7 @@ describe("runTrackedBuild", () => {
   test("fails the build when a tool turn cannot be saved after a write", async () => {
     const { manager, projectId } = await setup()
     const store = new MemoryStore()
-    const snapshots = new MemorySnapshots()
+    const snapshots = new MemorySnapshots(() => store.onlyBuild().status)
     const runner = new AgentRunner()
     const provider: ProviderClient = {
       async *stream() {
@@ -964,7 +965,132 @@ describe("runTrackedBuild", () => {
     expect(store.onlyBuild().status).toBe("error")
     expect(store.onlyBuild().error).toBe("write failed")
     expect(store.summaries).toEqual([])
-    expect(snapshots.calls).toHaveLength(0)
+    expect(snapshots.calls).toEqual([
+      {
+        projectId,
+        label: "Incomplete build: build it",
+        buildId: "build_1"
+      }
+    ])
+    expect(snapshots.statusAtCreate).toEqual(["error"])
+  })
+
+  test("saves a partial snapshot when validation fails after edits", async () => {
+    const { manager, projectId, dir } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots(() => store.onlyBuild().status)
+    const runner = new AgentRunner()
+    const script: Script = {
+      turns: [
+        [
+          {
+            type: "tool_call",
+            call: {
+              id: "call_1",
+              name: "write_file",
+              arguments: {
+                path: "src/App.tsx",
+                content:
+                  "export default function App() { return <p>partial</p> }\n"
+              }
+            }
+          },
+          { type: "done", finishReason: "tool_calls", reasoning: "" }
+        ],
+        [
+          { type: "text", delta: "App: Broken.\nCompleted:\n- Tried\nIssues:\n- Type error" },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ],
+        [
+          { type: "text", delta: "Still broken." },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ],
+        [
+          { type: "text", delta: "Still broken again." },
+          { type: "done", finishReason: "stop", reasoning: "" }
+        ]
+      ],
+      calls: []
+    }
+
+    await expect(
+      runTrackedBuild(projectId, "add a timer", {
+        manager,
+        provider: scriptedProvider(script),
+        store,
+        runner,
+        snapshots,
+        validate: async () => failedValidation(),
+        mode: "edit"
+      })
+    ).rejects.toThrow("TypeScript validation failed")
+
+    expect(store.onlyBuild().status).toBe("error")
+    expect(snapshots.calls).toEqual([
+      {
+        projectId,
+        label: "Incomplete build: add a timer",
+        buildId: "build_1"
+      }
+    ])
+    expect(snapshots.statusAtCreate).toEqual(["error"])
+    expect(await readFile(path.join(dir, "src", "App.tsx"), "utf8")).toContain(
+      "partial"
+    )
+  })
+
+  test("saves a partial snapshot when a build is stopped after edits", async () => {
+    const { manager, projectId } = await setup()
+    const store = new MemoryStore()
+    const snapshots = new MemorySnapshots(() => store.onlyBuild().status)
+    const runner = new AgentRunner()
+    const controller = new AbortController()
+    const script: Script = {
+      turns: [
+        [
+          {
+            type: "tool_call",
+            call: {
+              id: "call_1",
+              name: "write_file",
+              arguments: {
+                path: "src/App.tsx",
+                content:
+                  "export default function App() { return <p>stopped</p> }\n"
+              }
+            }
+          },
+          { type: "done", finishReason: "tool_calls", reasoning: "" }
+        ]
+      ],
+      calls: []
+    }
+
+    await expect(
+      runTrackedBuild(projectId, "add a timer", {
+        manager,
+        provider: scriptedProvider(script),
+        store,
+        runner,
+        snapshots,
+        mode: "edit",
+        validate: async () => PASSING_VALIDATION,
+        signal: controller.signal,
+        onEvent: (event) => {
+          if (event.type === "tool_result") controller.abort()
+        }
+      })
+    ).rejects.toThrow("stopped")
+
+    expect(store.onlyBuild().status).toBe("stopped")
+    expect(snapshots.calls).toEqual([
+      {
+        projectId,
+        label: "Stopped build: add a timer",
+        buildId: "build_1"
+      }
+    ])
+    expect(snapshots.statusAtCreate).toEqual(["stopped"])
   })
 
   test("marks the build failed when the provider throws", async () => {
@@ -1107,6 +1233,20 @@ describe("snapshotLabel", () => {
 
     const label = snapshotLabel("x".repeat(140))
     expect(label.length).toBe(120)
+    expect(label.endsWith("...")).toBe(true)
+  })
+
+  test("prefixes partial snapshot labels and keeps the cap", () => {
+    expect(partialSnapshotLabel("  add\n a  timer ", "error")).toBe(
+      "Incomplete build: add a timer"
+    )
+    expect(partialSnapshotLabel("stop this", "stopped")).toBe(
+      "Stopped build: stop this"
+    )
+
+    const label = partialSnapshotLabel("x".repeat(140), "error")
+    expect(label.length).toBe(120)
+    expect(label.startsWith("Incomplete build: ")).toBe(true)
     expect(label.endsWith("...")).toBe(true)
   })
 })

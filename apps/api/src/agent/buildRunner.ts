@@ -325,13 +325,28 @@ export async function startTrackedBuild(
       }
     } catch (error) {
       // The original failure matters more than a cleanup failure.
+      const status = failureStatus(runOptions.signal)
+
       await store
         .finishBuild({
           buildId: build.id,
-          status: failureStatus(runOptions.signal),
+          status,
           error: errorMessage(error)
         })
         .catch(() => {})
+
+      // A failed or stopped build can still leave useful edits behind. Keep
+      // them in history without hiding the build error.
+      if (mutated) {
+        try {
+          await snapshots.create(projectId, {
+            buildId: build.id,
+            label: partialSnapshotLabel(prompt, status)
+          })
+        } catch (snapshotError) {
+          console.error("partial snapshot creation failed", snapshotError)
+        }
+      }
 
       throw error
     } finally {
@@ -359,10 +374,23 @@ function isProviderFailure(error: unknown): boolean {
   return typeof status === "number"
 }
 
-export function snapshotLabel(prompt: string): string {
+export function snapshotLabel(
+  prompt: string,
+  maxLength: number = SNAPSHOT_LABEL_MAX
+): string {
   const text = prompt.trim().replace(/\s+/g, " ")
-  if (text.length <= SNAPSHOT_LABEL_MAX) return text
-  return `${text.slice(0, SNAPSHOT_LABEL_MAX - 3)}...`
+  const limit = Math.max(1, maxLength)
+  if (text.length <= limit) return text
+  if (limit <= 3) return text.slice(0, limit)
+  return `${text.slice(0, limit - 3)}...`
+}
+
+export function partialSnapshotLabel(
+  prompt: string,
+  status: BuildStatus
+): string {
+  const prefix = status === "stopped" ? "Stopped build: " : "Incomplete build: "
+  return `${prefix}${snapshotLabel(prompt, SNAPSHOT_LABEL_MAX - prefix.length)}`
 }
 
 // A build whose files compile still deserves a summary when the provider drops
