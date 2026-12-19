@@ -41,9 +41,15 @@ const IGNORED_NAMES = new Set([
   "yarn.lock"
 ]);
 
+export type WorkspaceHydrator = (input: {
+  projectId: string;
+  workspaceDir: string;
+}) => Promise<boolean>;
+
 export type WorkspaceManagerOptions = {
   rootDir?: string;
   templateDir?: string;
+  hydrator?: WorkspaceHydrator;
 };
 
 export class WorkspaceError extends Error {
@@ -56,6 +62,7 @@ export class WorkspaceError extends Error {
 export class WorkspaceManager {
   private readonly rootDir: string;
   private readonly templateDir: string;
+  private hydrator: WorkspaceHydrator | null;
   // Ensures that two concurrent requests for the same new project do not copy
   // the template into the same folder twice.
   private readonly pending = new Map<string, Promise<string>>();
@@ -68,6 +75,12 @@ export class WorkspaceManager {
       options.templateDir ??
         envPath("WORKSPACE_TEMPLATE_DIR", DEFAULT_TEMPLATE_DIR)
     );
+    this.hydrator = options.hydrator ?? null;
+  }
+
+  // Configure snapshot hydration for missing workspaces.
+  setHydrator(hydrator: WorkspaceHydrator | null): void {
+    this.hydrator = hydrator;
   }
 
   // The folder that holds one project's files.
@@ -182,14 +195,6 @@ export class WorkspaceManager {
       return target;
     }
 
-    const template = await stat(this.templateDir).catch(() => null);
-
-    if (!template?.isDirectory()) {
-      throw new WorkspaceError(
-        `workspace template is missing at ${this.templateDir}`
-      );
-    }
-
     await mkdir(this.rootDir, { recursive: true });
 
     // Copy into a temporary folder first so a failed copy never leaves a
@@ -200,7 +205,23 @@ export class WorkspaceManager {
     );
 
     try {
-      await copyTree(this.templateDir, staging);
+      await mkdir(staging, { recursive: true });
+      const hydrated = this.hydrator
+        ? await this.hydrator({ projectId, workspaceDir: staging })
+        : false;
+
+      if (!hydrated) {
+        const template = await stat(this.templateDir).catch(() => null);
+
+        if (!template?.isDirectory()) {
+          throw new WorkspaceError(
+            `workspace template is missing at ${this.templateDir}`
+          );
+        }
+
+        await copyTree(this.templateDir, staging);
+      }
+
       await rename(staging, target);
     } catch (error) {
       await rm(staging, { recursive: true, force: true });
@@ -209,6 +230,8 @@ export class WorkspaceManager {
       // existence check and the rename.
       const raced = await stat(target).catch(() => null);
       if (raced?.isDirectory()) return target;
+
+      if (error instanceof WorkspaceError) throw error;
 
       throw new WorkspaceError(
         `could not create the workspace for project "${projectId}"`,

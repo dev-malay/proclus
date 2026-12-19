@@ -9,7 +9,7 @@
 
 A prompt-to-app builder built with Bun, TypeScript, and Turborepo. Generates React apps in local workspaces with compact project context instead of transcript replay, batched file tools, provider retries with fallback, and TypeScript validation that gates every build before a snapshot is saved.
 
-**Run:** API (`:4000`) · Web (`:5173`) · Preview (one Vite server per project)
+**Run:** API (`:4000`) · Web (`:5173`) · Preview proxy (`/projects/:id/preview/`) · Deploy: Render single Docker service
 
 ---
 
@@ -18,13 +18,14 @@ A prompt-to-app builder built with Bun, TypeScript, and Turborepo. Generates Rea
 ```mermaid
 flowchart LR
     subgraph Client
-        WEB["Web App<br/>Vite + React<br/>:5173"]
+        WEB["Web App<br/>Vite + React<br/>:5173 dev<br/>same origin in prod"]
     end
 
     subgraph API
-        HTTP["Elysia HTTP<br/>:4000"]
+        HTTP["Elysia HTTP<br/>:4000 or Render PORT<br/>API + static web"]
         AUTH["Better Auth<br/>email + GitHub"]
         LIVE["SSE Live Sessions<br/>build events"]
+        PROXY["Preview Proxy<br/>/projects/:id/preview/"]
         PREVIEW["Preview Manager<br/>Vite dev server"]
     end
 
@@ -41,15 +42,16 @@ flowchart LR
     end
 
     subgraph Storage
-        PG[("Postgres<br/>projects · builds<br/>messages · snapshots")]
-        WS[("Workspaces<br/>.proclus/workspaces")]
-        SNAP[("Snapshots<br/>.proclus/snapshots")]
+        PG[("Postgres<br/>projects, builds,<br/>messages, snapshots")]
+        WS[("Workspaces<br/>ephemeral + hydrated")]
+        SNAP[("Snapshot Files<br/>local disk or Postgres")]
     end
 
     WEB --> HTTP
     HTTP --> AUTH
     HTTP --> LIVE
-    HTTP --> PREVIEW
+    HTTP --> PROXY
+    PROXY --> PREVIEW
     HTTP --> LOOP
     LOOP --> CTX
     LOOP --> VALIDATE
@@ -61,6 +63,7 @@ flowchart LR
     LOOP --> PG
     VALIDATE --> SNAP
     PREVIEW --> WS
+    SNAP -. hydrate .-> WS
     LIVE --> WEB
 ```
 
@@ -108,16 +111,24 @@ flowchart LR
 - **History**: `GET /projects/:id/snapshots` returns newest first, and the History tab refreshes when a build finishes.
 - **Restore**: Restoring a snapshot first saves the current files in a safety snapshot.
 - **Retention**: 20 snapshots per project by default, older snapshots are removed.
+- **Persistent Storage**: `SNAPSHOT_STORAGE=postgres` keeps snapshot files in Postgres, and a missing workspace is hydrated from the latest snapshot after an ephemeral restart.
 
 ### Preview
 - **Per-Project Dev Server**: Each project gets a Vite preview server on demand, with template modules linked in.
+- **Same-Origin Proxy**: Preview pages and assets are served under `/projects/:id/preview/` through the API origin, so remote deployments need only one public port.
+- **Remote URLs**: Preview links are built from forwarded host headers, so they work behind Render and the authenticated proxy checks project ownership.
 - **Idle Shutdown**: A quiet preview stops after 10 minutes so ports do not pile up.
+
+### Deployment
+- **Single Service**: One Docker image builds the web app and serves `apps/web/dist`, the API, auth, and previews from one origin.
+- **Startup Safety**: The container runs database migrations before the API starts, and stale `running` builds are marked failed on boot.
+- **Free Tier Ready**: `render.yaml` targets a free Render Web Service with `/health`, `SNAPSHOT_STORAGE=postgres`, and secrets kept out of the image.
 
 ### API
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/config` | Public flags the sign-in screen needs (GitHub enabled) |
-| `GET` | `/health` | Empty `200` |
+| `GET` | `/health` | Health check, returns `{"status":"ok"}` |
 | `GET` | `/projects` | List the signed-in user's projects, newest first |
 | `POST` | `/projects` | Create a project and scaffold its workspace |
 | `POST` | `/projects/:id/builds` | Start a build, returns `202` with `buildId` |
@@ -127,6 +138,9 @@ flowchart LR
 | `GET` | `/projects/:id/snapshots` | Snapshot history, newest first |
 | `POST` | `/projects/:id/snapshots/:snapshotId/restore` | Restore a snapshot, keeping a safety copy |
 | `POST` | `/projects/:id/preview` | Start or reuse the project preview server |
+| `GET` | `/projects/:id/preview` | Redirect to the project preview base path |
+| `GET` | `/projects/:id/preview/*` | Authenticated proxy to the project preview server |
+| `GET` | `/*` | Built web app with SPA fallback |
 | `*` | `/api/auth/*` | Better Auth sign-up, sign-in, sign-out, session |
 
 ---
@@ -134,7 +148,7 @@ flowchart LR
 ## Getting Started
 
 ### Prerequisites
-- Bun 1.3 or newer
+- Bun 1.4 or newer. The Docker image uses Bun 1.4.4.
 - Docker for Postgres. Redis is in the compose file but not used yet.
 - A provider API key. Gemini and Groq both have free tiers.
 
@@ -155,11 +169,13 @@ The API listens on `:4000` and the web app on `:5173`. Vite prints the web URL o
 | Variable | Default | Description |
 |---|---|---|
 | `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/proclus` | Postgres connection string |
+| `PORT` | `4000` | API HTTP port, Render injects its own value |
 | `REDIS_URL` | `redis://localhost:6379` | Reserved for future coordination |
-| `WEB_ORIGIN` | `http://localhost:5173` | Allowed browser origin for CORS and auth |
-| `VITE_API_URL` | `http://localhost:4000` | Web build-time API base URL |
-| `BETTER_AUTH_SECRET` | _(empty)_ | Signing secret for sessions |
-| `BETTER_AUTH_URL` | `http://localhost:4000` | Better Auth base URL |
+| `WEB_ORIGIN` | `RENDER_EXTERNAL_URL` or `http://localhost:5173` | Allowed browser origin for CORS and auth |
+| `VITE_API_URL` | `http://localhost:4000` in dev, same origin in production | Web build-time API base URL |
+| `RENDER_EXTERNAL_URL` | _(set by Render)_ | Public HTTPS origin used for auth, CORS, and preview URLs |
+| `BETTER_AUTH_SECRET` | _(empty)_ | Signing secret for sessions, generated by `render.yaml` |
+| `BETTER_AUTH_URL` | `RENDER_EXTERNAL_URL` when set | Better Auth base URL |
 | `GITHUB_CLIENT_ID` | _(empty)_ | GitHub OAuth client id, GitHub sign-in is off when unset |
 | `GITHUB_CLIENT_SECRET` | _(empty)_ | GitHub OAuth client secret |
 | `AGENT_PROVIDER` | `gemini` | Primary provider: `deepseek`, `openai`, `claude`, `gemini`, `opencode`, `groq` |
@@ -167,7 +183,9 @@ The API listens on `:4000` and the web app on `:5173`. Vite prints the web URL o
 | `AGENT_FALLBACKS` | `gemini, groq` | Fallback chain as `provider` or `provider:model`, `none` disables it |
 | `WORKSPACES_DIR` | `.proclus/workspaces` | Generated app folders, relative paths resolve from the repo root |
 | `WORKSPACE_TEMPLATE_DIR` | `apps/react-template` | Template copied into each new workspace |
-| `SNAPSHOTS_DIR` | `.proclus/snapshots` | Snapshot storage root |
+| `SNAPSHOT_STORAGE` | `local` | Snapshot file storage: `local` or `postgres` |
+| `SNAPSHOTS_DIR` | `.proclus/snapshots` | Local snapshot storage root, used when `SNAPSHOT_STORAGE=local` |
+| `WEB_DIST_DIR` | `apps/web/dist` | Built web app directory served by the API |
 | `SNAPSHOT_RETENTION_LIMIT` | `20` | Snapshots kept per project |
 | `LIVE_BUILD_TTL_MS` | `60000` | How long a finished build stays on the event stream |
 | `PREVIEW_IDLE_TTL_MS` | `600000` | Idle preview shutdown |
@@ -181,6 +199,43 @@ The API listens on `:4000` and the web app on `:5173`. Vite prints the web URL o
 
 ---
 
+## Deployment
+
+The repository deploys as one Render Web Service built from the `Dockerfile`. The service serves the built web app, API, auth, preview proxy, and preview assets from one origin, so Better Auth `SameSite=Lax` cookies work without cross-site settings.
+
+### Render
+
+1. Create a free Neon Postgres database and copy its connection string. Render free Postgres expires after 30 days, so Neon avoids a forced database replacement.
+2. Push the repository to GitHub.
+3. In Render, create a Blueprint from `render.yaml`, or create a Docker Web Service pointing at the repository.
+4. Set `DATABASE_URL`, `GEMINI_API_KEY`, and `GROQ_API_KEY`. Render generates `BETTER_AUTH_SECRET`.
+5. Deploy. The container runs `bun run --cwd packages/db db:migrate` before starting the API, and Render checks `/health`.
+
+`render.yaml` configures the free plan and `SNAPSHOT_STORAGE=postgres`. Snapshot files persist in the `project_snapshot_file` table, and a missing workspace is restored from the latest snapshot on demand. Builds that were running before a restart are marked failed on startup.
+
+### Docker
+
+```bash
+docker build -t proclus .
+docker run --rm -p 4000:4000 \
+  -e DATABASE_URL=postgres://postgres:postgres@host.docker.internal:5432/proclus \
+  -e BETTER_AUTH_SECRET=change-me \
+  -e SNAPSHOT_STORAGE=postgres \
+  proclus
+```
+
+The app is then at `http://localhost:4000` and `/health` returns `{"status":"ok"}`. The container applies migrations and starts the API on `PORT`.
+
+### Free Tier Notes
+
+- Render free services spin down after 15 minutes of inactivity and wake in about a minute.
+- The free instance has 512 MB RAM and an ephemeral filesystem. Workspaces are rebuilt from Postgres snapshots when needed.
+- Render free Postgres expires after 30 days, so use Neon free Postgres for `DATABASE_URL`.
+- Shared Gemini and Groq keys hit free daily limits quickly. Add rate limits or per-user keys before opening a public instance.
+- Previews run inside the same container and are reachable remotely at `https://<service>.onrender.com/projects/<project-id>/preview/`. Each active preview uses extra memory, so the 10-minute idle shutdown matters on the free tier.
+
+---
+
 ## Project Structure
 
 ```
@@ -188,7 +243,8 @@ proclus/
 ├── apps/
 │   ├── api/                        # Elysia HTTP API :4000
 │   │   └── src/
-│   │       ├── server.ts           # routes, auth, builds, snapshots, preview
+│   │       ├── server.ts           # routes, auth, builds, snapshots, preview proxy
+│   │       ├── web.ts              # built web static serving and SPA fallback
 │   │       ├── auth.ts             # Better Auth email/password + GitHub
 │   │       ├── session.ts          # session lookup from request headers
 │   │       ├── agent/
@@ -205,13 +261,15 @@ proclus/
 │   │       │   ├── sse.ts          # SSE response helper
 │   │       │   ├── summary.ts      # project summary
 │   │       │   ├── transcript.ts   # build and message persistence
-│   │       │   └── workspace.ts    # workspace layout and path safety
+│   │       │   └── workspace.ts    # workspace layout, hydration, path safety
 │   │       ├── preview/
 │   │       │   ├── preview.ts      # preview manager with idle shutdown
+│   │       │   ├── proxy.ts        # same-origin preview reverse proxy
 │   │       │   └── vite.ts         # Vite server startup
 │   │       └── snapshots/
 │   │           ├── manager.ts      # snapshot creation and history
-│   │           ├── storage.ts      # manifest and file copy
+│   │           ├── storage.ts      # local disk and Postgres snapshot storage
+│   │           ├── hydrate.ts      # latest snapshot workspace hydration
 │   │           ├── restore.ts      # restore with safety snapshot
 │   │           └── history.ts      # public history shape
 │   ├── web/                        # Vite + React builder UI :5173
@@ -224,7 +282,10 @@ proclus/
 │   ├── ui/                         # Shared React components
 │   ├── eslint-config/              # Shared ESLint config
 │   └── typescript-config/          # Shared tsconfigs
-├── docker-compose.yml              # Postgres and Redis
+├── .dockerignore                   # Build context exclusions
+├── Dockerfile                      # Single-service image for web, API, previews
+├── docker-compose.yml              # Local Postgres and Redis
+├── render.yaml                     # Render free Docker web service blueprint
 └── turbo.json                      # build, dev, lint, test pipelines
 ```
 
@@ -391,9 +452,11 @@ curl -X POST http://localhost:4000/projects/$PROJECT_ID/preview -b cookies.txt
 
 ```json
 {
-  "url": "http://127.0.0.1:5174"
+  "url": "http://localhost:4000/projects/51ce1622-5583-4d86-a0e4-ee1a12b43781/preview/"
 }
 ```
+
+Open the returned URL with the session cookie. `GET /projects/:id/preview/*` proxies pages and assets to the project's Vite server, so previews work through the same public origin in production.
 
 ---
 
@@ -410,6 +473,7 @@ prompt → create build → load compact context → model turn
 - **Repair**: 6 steps, fresh context with only the errors, the file tree, and the failing files.
 - **Recovery**: A build whose files validate is completed with a local summary if the provider fails after a mutation. Database or local errors still fail the build.
 - **Snapshots**: Only successful builds create one. History shows the label, file count, size, and restore time.
+- **Persistence**: Snapshots stay on local disk by default and move to Postgres with `SNAPSHOT_STORAGE=postgres`. Missing workspaces hydrate from the latest snapshot after a restart.
 - **Live stream**: Events stay in memory for `LIVE_BUILD_TTL_MS`, so a reload can resume with `after` or `Last-Event-ID`.
 
 ---

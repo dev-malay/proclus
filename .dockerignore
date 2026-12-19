@@ -1,0 +1,15 @@
+.git
+.gitignore
+.env
+.env.*
+.proclus
+.turbo
+node_modules
+**/node_modules
+dist
+**/dist
+coverage
+**/coverage
+*.tsbuildinfo
+*.log
+docker-compose.yml

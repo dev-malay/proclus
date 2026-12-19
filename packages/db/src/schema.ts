@@ -1,5 +1,5 @@
 import { relations } from "drizzle-orm";
-import { bigserial, boolean, index, integer, jsonb, pgTable, text, timestamp } from "drizzle-orm/pg-core";
+import { bigserial, boolean, index, integer, jsonb, pgTable, primaryKey, text, timestamp } from "drizzle-orm/pg-core";
 
 // Better auth managed tables.  drizzle adapter reads these at runtime
 
@@ -163,6 +163,28 @@ export const projectSnapshot = pgTable(
   (table) => [
     index("project_snapshot_project_created_idx").on(table.projectId, table.createdAt),
     index("project_snapshot_build_id_idx").on(table.buildId)
+  ]
+);
+
+// Snapshot files stored in Postgres so ephemeral deployments keep history.
+export const projectSnapshotFile = pgTable(
+  "project_snapshot_file",
+  {
+    snapshotId: text("snapshot_id").notNull(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => project.id, { onDelete: "cascade" }),
+    path: text("path").notNull(),
+    size: integer("size").notNull(),
+    sha256: text("sha256").notNull(),
+    content: text("content").notNull()
+  },
+  (table) => [
+    primaryKey({ columns: [table.snapshotId, table.path] }),
+    index("project_snapshot_file_project_snapshot_idx").on(
+      table.projectId,
+      table.snapshotId
+    )
   ]
 );
 

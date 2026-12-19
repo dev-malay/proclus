@@ -10,6 +10,8 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { and, asc, eq } from "drizzle-orm";
+import { db, projectSnapshot, projectSnapshotFile } from "@repo/db";
 import { isIgnoredWorkspaceEntry } from "../agent/workspace";
 
 // frozen copy of a project's files
@@ -43,6 +45,11 @@ export type SnapshotCapture = {
   sizeBytes: number;
 };
 
+export type SnapshotFileContents = {
+  path: string;
+  contents: Uint8Array;
+};
+
 export type CaptureSnapshotInput = {
   projectId: string;
   snapshotId: string;
@@ -55,10 +62,13 @@ export type SnapshotStorageOptions = {
 };
 
 export interface SnapshotStorage {
-  dirFor(projectId: string, snapshotId: string): string;
-  filesDirFor(projectId: string, snapshotId: string): string;
   capture(input: CaptureSnapshotInput): Promise<SnapshotCapture>;
   readManifest(projectId: string, snapshotId: string): Promise<SnapshotManifest>;
+  readFiles(
+    projectId: string,
+    snapshotId: string,
+    manifest: SnapshotManifest
+  ): Promise<SnapshotFileContents[]>;
   remove(projectId: string, snapshotId: string): Promise<boolean>;
 }
 
@@ -94,13 +104,7 @@ export class LocalSnapshotStorage implements SnapshotStorage {
   async capture(input: CaptureSnapshotInput): Promise<SnapshotCapture> {
     const { projectId, snapshotId } = input;
     const target = this.dirFor(projectId, snapshotId);
-    const source = path.resolve(input.sourceDir);
-    const sourceInfo = await stat(source).catch(() => null);
-
-    if (!sourceInfo?.isDirectory()) {
-      throw new SnapshotError(`snapshot source is missing at ${source}`);
-    }
-
+    const scanned = await scanSnapshotSource(input.sourceDir);
     const existing = await stat(target).catch(() => null);
 
     if (existing) {
@@ -115,35 +119,27 @@ export class LocalSnapshotStorage implements SnapshotStorage {
     );
 
     try {
-      await mkdir(path.join(staging, FILES_DIR), { recursive: true });
+      const filesDir = path.join(staging, FILES_DIR);
+      await mkdir(filesDir, { recursive: true });
 
-      const files: SnapshotFile[] = [];
-      await copyTree(
-        source,
-        path.join(staging, FILES_DIR),
-        "",
-        files
-      );
-      files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      for (const file of scanned.files) {
+        const targetPath = path.join(filesDir, ...file.path.split("/"));
+        await mkdir(path.dirname(targetPath), { recursive: true });
+        await writeFile(targetPath, file.contents);
+      }
 
-      const manifest: SnapshotManifest = {
-        version: 1,
+      const manifest = createManifest(
         projectId,
         snapshotId,
-        createdAt: (input.createdAt ?? new Date()).toISOString(),
-        files
-      };
+        input.createdAt,
+        scanned.files
+      );
       const bytes = serializeManifest(manifest);
 
       await writeFile(path.join(staging, MANIFEST_FILE), bytes);
       await rename(staging, target);
 
-      return {
-        manifest,
-        manifestHash: sha256(bytes),
-        fileCount: files.length,
-        sizeBytes: files.reduce((total, file) => total + file.size, 0)
-      };
+      return captureResult(manifest, bytes);
     } catch (error) {
       await rm(staging, { recursive: true, force: true });
 
@@ -188,6 +184,33 @@ export class LocalSnapshotStorage implements SnapshotStorage {
     return parseManifest(data, projectId, snapshotId);
   }
 
+  async readFiles(
+    projectId: string,
+    snapshotId: string,
+    manifest: SnapshotManifest
+  ): Promise<SnapshotFileContents[]> {
+    const filesDir = this.filesDirFor(projectId, snapshotId);
+    const files: SnapshotFileContents[] = [];
+
+    for (const file of manifest.files) {
+      const source = path.join(filesDir, ...file.path.split("/"));
+      let contents: Buffer;
+
+      try {
+        contents = await readFile(source);
+      } catch (error) {
+        throw new SnapshotError(`snapshot file "${file.path}" is missing`, {
+          cause: error
+        });
+      }
+
+      verifySnapshotFile(file, contents);
+      files.push({ path: file.path, contents });
+    }
+
+    return files;
+  }
+
   // false if folder already gone
   async remove(projectId: string, snapshotId: string): Promise<boolean> {
     const target = this.dirFor(projectId, snapshotId);
@@ -200,14 +223,189 @@ export class LocalSnapshotStorage implements SnapshotStorage {
   }
 }
 
-async function copyTree(
-  source: string,
-  target: string,
-  prefix: string,
-  files: SnapshotFile[]
-): Promise<void> {
-  await mkdir(target, { recursive: true });
+export class PostgresSnapshotStorage implements SnapshotStorage {
+  async capture(input: CaptureSnapshotInput): Promise<SnapshotCapture> {
+    const { projectId, snapshotId } = input;
+    assertSegment("project id", projectId);
+    assertSegment("snapshot id", snapshotId);
 
+    const scanned = await scanSnapshotSource(input.sourceDir);
+    const existing = await db
+      .select({ path: projectSnapshotFile.path })
+      .from(projectSnapshotFile)
+      .where(
+        and(
+          eq(projectSnapshotFile.projectId, projectId),
+          eq(projectSnapshotFile.snapshotId, snapshotId)
+        )
+      )
+      .limit(1);
+
+    if (existing.length > 0) {
+      throw new SnapshotError(`snapshot "${snapshotId}" already exists`);
+    }
+
+    const manifest = createManifest(
+      projectId,
+      snapshotId,
+      input.createdAt,
+      scanned.files
+    );
+    const bytes = serializeManifest(manifest);
+
+    if (scanned.files.length > 0) {
+      try {
+        await db.insert(projectSnapshotFile).values(
+          scanned.files.map((file) => ({
+            snapshotId,
+            projectId,
+            path: file.path,
+            size: file.size,
+            sha256: file.sha256,
+            content: Buffer.from(file.contents).toString("base64")
+          }))
+        );
+      } catch (error) {
+        throw new SnapshotError(`could not store snapshot "${snapshotId}"`, {
+          cause: error
+        });
+      }
+    }
+
+    return captureResult(manifest, bytes);
+  }
+
+  async readManifest(
+    projectId: string,
+    snapshotId: string
+  ): Promise<SnapshotManifest> {
+    assertSegment("project id", projectId);
+    assertSegment("snapshot id", snapshotId);
+
+    const [row] = await db
+      .select({ createdAt: projectSnapshot.createdAt })
+      .from(projectSnapshot)
+      .where(
+        and(
+          eq(projectSnapshot.projectId, projectId),
+          eq(projectSnapshot.id, snapshotId)
+        )
+      )
+      .limit(1);
+
+    if (!row) {
+      throw new SnapshotError(
+        `snapshot "${snapshotId}" is missing its manifest`
+      );
+    }
+
+    const files = await db
+      .select({
+        path: projectSnapshotFile.path,
+        size: projectSnapshotFile.size,
+        sha256: projectSnapshotFile.sha256
+      })
+      .from(projectSnapshotFile)
+      .where(
+        and(
+          eq(projectSnapshotFile.projectId, projectId),
+          eq(projectSnapshotFile.snapshotId, snapshotId)
+        )
+      )
+      .orderBy(asc(projectSnapshotFile.path));
+
+    const value: unknown = {
+      version: 1,
+      projectId,
+      snapshotId,
+      createdAt: row.createdAt.toISOString(),
+      files
+    };
+
+    return parseManifest(value, projectId, snapshotId);
+  }
+
+  async readFiles(
+    projectId: string,
+    snapshotId: string,
+    manifest: SnapshotManifest
+  ): Promise<SnapshotFileContents[]> {
+    assertSegment("project id", projectId);
+    assertSegment("snapshot id", snapshotId);
+
+    const rows = await db
+      .select({
+        path: projectSnapshotFile.path,
+        content: projectSnapshotFile.content
+      })
+      .from(projectSnapshotFile)
+      .where(
+        and(
+          eq(projectSnapshotFile.projectId, projectId),
+          eq(projectSnapshotFile.snapshotId, snapshotId)
+        )
+      );
+    const stored = new Map(rows.map((row) => [row.path, row.content]));
+    const files: SnapshotFileContents[] = [];
+
+    for (const file of manifest.files) {
+      const content = stored.get(file.path);
+
+      if (content === undefined) {
+        throw new SnapshotError(`snapshot file "${file.path}" is missing`);
+      }
+
+      const contents = Buffer.from(content, "base64");
+      verifySnapshotFile(file, contents);
+      files.push({ path: file.path, contents });
+    }
+
+    return files;
+  }
+
+  async remove(projectId: string, snapshotId: string): Promise<boolean> {
+    assertSegment("project id", projectId);
+    assertSegment("snapshot id", snapshotId);
+
+    const rows = await db
+      .delete(projectSnapshotFile)
+      .where(
+        and(
+          eq(projectSnapshotFile.projectId, projectId),
+          eq(projectSnapshotFile.snapshotId, snapshotId)
+        )
+      )
+      .returning({ path: projectSnapshotFile.path });
+
+    return rows.length > 0;
+  }
+}
+
+type ScannedSnapshotFile = SnapshotFile & {
+  contents: Uint8Array;
+};
+
+async function scanSnapshotSource(
+  sourceDir: string
+): Promise<{ files: ScannedSnapshotFile[] }> {
+  const source = path.resolve(sourceDir);
+  const sourceInfo = await stat(source).catch(() => null);
+
+  if (!sourceInfo?.isDirectory()) {
+    throw new SnapshotError(`snapshot source is missing at ${source}`);
+  }
+
+  const files: ScannedSnapshotFile[] = [];
+  await scanTree(source, "", files);
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { files };
+}
+
+async function scanTree(
+  source: string,
+  prefix: string,
+  files: ScannedSnapshotFile[]
+): Promise<void> {
   const entries = await readdir(source, { withFileTypes: true });
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
@@ -216,18 +414,61 @@ async function copyTree(
     if (entry.isSymbolicLink()) continue;
 
     const from = path.join(source, entry.name);
-    const to = path.join(target, entry.name);
     const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
 
     if (entry.isDirectory()) {
-      await copyTree(from, to, relative, files);
+      await scanTree(from, relative, files);
     } else if (entry.isFile()) {
       assertManifestPath(relative);
-
       const contents = await readFile(from);
-      await writeFile(to, contents);
-      files.push({ path: relative, size: contents.byteLength, sha256: sha256(contents)})
+      files.push({
+        path: relative,
+        size: contents.byteLength,
+        sha256: sha256(contents),
+        contents
+      });
     }
+  }
+}
+
+function createManifest(
+  projectId: string,
+  snapshotId: string,
+  createdAt: Date | undefined,
+  files: SnapshotFile[]
+): SnapshotManifest {
+  return {
+    version: 1,
+    projectId,
+    snapshotId,
+    createdAt: (createdAt ?? new Date()).toISOString(),
+    files: files.map((file) => ({
+      path: file.path,
+      size: file.size,
+      sha256: file.sha256
+    }))
+  };
+}
+
+function captureResult(
+  manifest: SnapshotManifest,
+  bytes: string
+): SnapshotCapture {
+  return {
+    manifest,
+    manifestHash: sha256(bytes),
+    fileCount: manifest.files.length,
+    sizeBytes: manifest.files.reduce((total, file) => total + file.size, 0)
+  };
+}
+
+function verifySnapshotFile(file: SnapshotFile, contents: Uint8Array): void {
+  if (contents.byteLength !== file.size) {
+    throw new SnapshotError(`snapshot file "${file.path}" has the wrong size`);
+  }
+
+  if (sha256(contents) !== file.sha256) {
+    throw new SnapshotError(`snapshot file "${file.path}" has the wrong hash`);
   }
 }
 
@@ -316,7 +557,8 @@ function parseManifest(
     projectId,
     snapshotId,
     createdAt,
-    files }
+    files
+  };
 }
 
 function assertManifestPath(value: unknown): asserts value is string {
@@ -362,16 +604,21 @@ function sha256(value: string | Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-
 
 function envPath(name: string, fallback: string): string {
   const value = process.env[name]?.trim();
   return value ? path.resolve(REPO_ROOT, value) : fallback;
 }
 
+export function createSnapshotStorage(): SnapshotStorage {
+  const mode = process.env["SNAPSHOT_STORAGE"]?.trim().toLowerCase();
+  return mode === "postgres"
+    ? new PostgresSnapshotStorage()
+    : new LocalSnapshotStorage();
+}
+
 // shared instance
-export const snapshotStorage = new LocalSnapshotStorage();
+export const snapshotStorage: SnapshotStorage = createSnapshotStorage();

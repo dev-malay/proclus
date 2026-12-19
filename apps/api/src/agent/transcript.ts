@@ -171,6 +171,20 @@ export const postgresTranscripts: TranscriptStore = {
   }
 }
 
+export const INTERRUPTED_BUILD_ERROR =
+  "The server restarted before this build finished. Send the request again to retry.";
+
+// A process restart leaves running rows behind; mark them failed on startup.
+export async function recoverInterruptedBuilds(): Promise<number> {
+  const rows = await db
+    .update(agentBuild)
+    .set({ status: "error", error: INTERRUPTED_BUILD_ERROR })
+    .where(eq(agentBuild.status, "running"))
+    .returning({ id: agentBuild.id });
+
+  return rows.length;
+}
+
 // Stored JSON is trusted less than live data. A bad row should fail loudly
 // instead of being sent to a provider as a half formed message.
 export function toChatMessage(role: string, content: unknown): ChatMessage {

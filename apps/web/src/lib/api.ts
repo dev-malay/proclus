@@ -1,10 +1,9 @@
 // Server contract + shared shapes for the web app.
-// Set VITE_API_URL at build time (Vercel env) for deployments; the fallback is the local
-// API from `bun run dev`. Baked in at build - changing it needs a redeploy, not a restart.
+// Set VITE_API_URL at build time to override the API base. Production uses
+// the same origin; local dev points at the API from `bun run dev`.
 
-
-
-export const API = import.meta.env.VITE_API_URL ?? 'http://localhost:4000'
+export const API =
+  import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '')
 
 export type Project = { id: string; name: string; createdAt: string; updatedAt: string }
 

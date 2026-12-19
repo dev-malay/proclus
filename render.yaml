@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: proclus
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: BETTER_AUTH_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: SNAPSHOT_STORAGE
+        value: postgres
+      - key: NODE_ENV
+        value: production

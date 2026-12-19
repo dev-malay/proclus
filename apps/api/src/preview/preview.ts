@@ -5,6 +5,7 @@ import {
   type WorkspaceManager
 } from "../agent/workspace"
 import { startVitePreview } from "./vite"
+import { previewBasePath } from "./proxy"
 
 // Local previews are dev servers for generated apps. One server per project,
 // started on demand and stopped after a quiet spell so ports do not pile up.
@@ -17,6 +18,7 @@ export type PreviewInput = {
   workspaceDir: string
   templateDir: string
   cacheDir: string
+  base: string
 }
 
 export type PreviewHandle = {
@@ -117,7 +119,8 @@ export class PreviewManager {
         projectId,
         workspaceDir,
         templateDir,
-        cacheDir: path.join(workspaceDir, CACHE_DIR)
+        cacheDir: path.join(workspaceDir, CACHE_DIR),
+        base: previewBasePath(projectId)
       })
 
       return { projectId, handle, timer: null }

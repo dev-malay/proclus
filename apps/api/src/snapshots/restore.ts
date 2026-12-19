@@ -1,7 +1,5 @@
-import { createHash } from "node:crypto";
 import {
   mkdir,
-  readFile,
   readdir,
   rmdir,
   rm,
@@ -22,7 +20,6 @@ import {
 import {
   SnapshotError,
   snapshotStorage as defaultStorage,
-  type SnapshotManifest,
   type SnapshotStorage
 } from "./storage";
 
@@ -54,11 +51,6 @@ export class SnapshotNotFoundError extends SnapshotError {
   }
 }
 
-type RestoredFile = {
-  path: string;
-  contents: Uint8Array;
-};
-
 export class SnapshotRestoreService {
   private readonly snapshots: SnapshotManager;
   private readonly storage: SnapshotStorage;
@@ -79,13 +71,14 @@ export class SnapshotRestoreService {
 
     if (!target) throw new SnapshotNotFoundError(snapshotId);
 
-    if (!(await this.workspaces.exists(projectId))) {
-      throw new SnapshotError(`workspace is missing for project "${projectId}"`);
+    await this.workspaces.ensure(projectId);
+    const manifest = await this.storage.readManifest(projectId, snapshotId);
+
+    for (const file of manifest.files) {
+      assertRestorablePath(file.path);
     }
 
-    const manifest = await this.storage.readManifest(projectId, snapshotId);
-    const files = await loadFiles(
-      this.storage,
+    const files = await this.storage.readFiles(
       projectId,
       snapshotId,
       manifest
@@ -115,49 +108,6 @@ export class SnapshotRestoreService {
 
     return { snapshot, safetySnapshot };
   }
-}
-
-async function loadFiles(
-  storage: SnapshotStorage,
-  projectId: string,
-  snapshotId: string,
-  manifest: SnapshotManifest
-): Promise<RestoredFile[]> {
-  const filesDir = storage.filesDirFor(projectId, snapshotId);
-  const files: RestoredFile[] = [];
-
-  for (const file of manifest.files) {
-    assertRestorablePath(file.path);
-
-    const source = path.join(filesDir, ...file.path.split("/"));
-    let contents: Buffer;
-
-    try {
-      contents = await readFile(source);
-    } catch (error) {
-      throw new SnapshotError(`snapshot file "${file.path}" is missing`, {
-        cause: error
-      });
-    }
-
-    if (contents.byteLength !== file.size) {
-      throw new SnapshotError(
-        `snapshot file "${file.path}" has the wrong size`
-      );
-    }
-
-    const digest = createHash("sha256").update(contents).digest("hex");
-
-    if (digest !== file.sha256) {
-      throw new SnapshotError(
-        `snapshot file "${file.path}" has the wrong hash`
-      );
-    }
-
-    files.push({ path: file.path, contents });
-  }
-
-  return files;
 }
 
 async function clearWorkspace(dir: string): Promise<void> {

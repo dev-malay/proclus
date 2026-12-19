@@ -92,6 +92,7 @@ describe("PreviewManager", () => {
     expect(fake.starts[0]?.cacheDir).toBe(
       path.join(workspaces.dirFor("project-1"), ".vite-preview")
     )
+    expect(fake.starts[0]?.base).toBe("/projects/project-1/preview/")
 
     const linked = await readFile(
       path.join(

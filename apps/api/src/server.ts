@@ -17,23 +17,80 @@ import {
   type StreamEvent
 } from "./agent/liveSessions";
 import { sseResponse } from "./agent/sse";
-import { postgresTranscripts } from "./agent/transcript";
+import {
+  postgresTranscripts,
+  recoverInterruptedBuilds
+} from "./agent/transcript";
 import { workspaces } from "./agent/workspace";
 import { previews } from "./preview/preview";
+import {
+  previewBasePath,
+  proxyPreview,
+  publicPreviewUrl
+} from "./preview/proxy";
 import { getSession } from "./session";
 import { snapshotSummaries, snapshotSummary } from "./snapshots/history";
+import { createWorkspaceHydrator } from "./snapshots/hydrate";
 import { snapshotManager } from "./snapshots/manager";
 import { SnapshotNotFoundError, snapshotRestore } from "./snapshots/restore";
+import { serveWebRequest } from "./web";
 
-
-const PORT = 4000;
+const parsedPort = Number(process.env["PORT"] ?? 4000);
+const PORT =
+  Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+    ? parsedPort
+    : 4000;
 const HEARTBEAT_MS = 8_000;
+
+workspaces.setHydrator(createWorkspaceHydrator());
+
+try {
+  const recovered = await recoverInterruptedBuilds();
+
+  if (recovered > 0) {
+    console.log(`marked ${recovered} interrupted builds as failed`);
+  }
+} catch (error) {
+  console.error("interrupted build recovery failed", error);
+}
+
+async function proxyPreviewResponse(
+  params: { id: string },
+  request: Request,
+  set: { status?: number | string }
+): Promise<Response | { error: string; message?: string }> {
+  const session = await getSession(request.headers);
+
+  if (!session) {
+    set.status = 401;
+    return { error: "unauthorized" };
+  }
+
+  if (!(await ownsProject(session.user.id, params.id))) {
+    set.status = 404;
+    return { error: "project_not_found" };
+  }
+
+  try {
+    const preview = await previews.start(params.id);
+    return await proxyPreview(request, preview.url);
+  } catch (error) {
+    console.error("preview proxy failed", error);
+    set.status = 502;
+    return {
+      error: "preview_failed",
+      message: "The preview could not start. Try again."
+    };
+  }
+}
 
 export const app = new Elysia()
   // credentials +explicit origin so the browser sends/accepts auth cookies corss
   .use(cors({ origin: WEB_ORIGIN, credentials: true }))
   // Better Auth routes (sign-up/in/out, session) mount at /api/auth/*
   .mount(auth.handler)
+  // Explicit GET route so the SPA catch-all does not shadow auth GET handlers.
+  .get("/api/auth/*", ({ request }) => auth.handler(request))
   // What the signin screen needs to know before anyone is signed in
   .get("/config", () => ({
     github: githubEnabled
@@ -358,7 +415,8 @@ export const app = new Elysia()
     }
 
     try {
-      return await previews.start(params.id);
+      await previews.start(params.id);
+      return { url: publicPreviewUrl(request, params.id) };
     } catch (error) {
       console.error("preview start failed", error);
       set.status = 500;
@@ -368,8 +426,40 @@ export const app = new Elysia()
       };
     }
   })
-  .listen(PORT);
-  
+  // Preview pages and assets are served through the API origin.
+  .get("/projects/:id/preview", async ({ params, request, set }) => {
+    const session = await getSession(request.headers);
+
+    if (!session) {
+      set.status = 401;
+      return { error: "unauthorized" };
+    }
+
+    if (!(await ownsProject(session.user.id, params.id))) {
+      set.status = 404;
+      return { error: "project_not_found" };
+    }
+
+    const url = new URL(request.url);
+
+    // Elysia matches trailing slashes to the exact route, so proxy the base path.
+    if (url.pathname.endsWith("/")) {
+      return proxyPreviewResponse(params, request, set);
+    }
+
+    return new Response(null, {
+      status: 307,
+      headers: {
+        location: `${previewBasePath(params.id)}${url.search}`
+      }
+    });
+  })
+  .get("/projects/:id/preview/*", ({ params, request, set }) =>
+    proxyPreviewResponse(params, request, set)
+  )
+  // The built web app shares this origin with the API in production.
+  .get("/*", ({ request }) => serveWebRequest(request))
+  .listen({ port: PORT, hostname: "0.0.0.0" });
 
 console.log(`api server -> http://localhost:${PORT}`);
 

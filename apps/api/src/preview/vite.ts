@@ -20,6 +20,7 @@ export type VitePreviewInput = {
   workspaceDir: string
   templateDir: string
   cacheDir: string
+  base: string
 }
 
 export type VitePreview = {
@@ -34,6 +35,7 @@ export async function startVitePreview(
 
   const server = await vite.createServer({
     root: input.workspaceDir,
+    base: input.base,
     configFile: path.join(input.workspaceDir, "vite.config.ts"),
     cacheDir: input.cacheDir,
     logLevel: "silent",
