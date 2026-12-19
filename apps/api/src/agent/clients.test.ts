@@ -685,6 +685,42 @@ describe("OpenAI-compatible provider", () => {
     ).not.toHaveProperty("extra_content");
   });
 
+  test("adds a placeholder signature when Gemini replays a call without one", () => {
+    const [turn] = translateChatMessages(
+      [
+        {
+          role: "assistant",
+          content: {
+            text: "",
+            reasoning: "",
+            toolCalls: [
+              { id: "call_1", name: "read_file", arguments: { path: "a.ts" } },
+              { id: "call_2", name: "read_file", arguments: { path: "b.ts" } }
+            ]
+          }
+        }
+      ],
+      false,
+      true
+    );
+
+    expect(turn).toMatchObject({
+      role: "assistant",
+      tool_calls: [
+        {
+          id: "call_1",
+          extra_content: {
+            google: { thought_signature: "skip_thought_signature_validator" }
+          }
+        },
+        { id: "call_2" }
+      ]
+    });
+    expect(
+      (turn as { tool_calls: Record<string, unknown>[] }).tool_calls[1]
+    ).not.toHaveProperty("extra_content");
+  });
+
   test("drops provider data for providers that do not need it", () => {
     const providerData = {
       google: { thought_signature: "sig-abc" }

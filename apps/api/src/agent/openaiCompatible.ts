@@ -47,6 +47,10 @@ type CompatUsage = CompletionUsage & {
   prompt_cache_miss_tokens?: number;
 };
 
+// Gemini documents this placeholder for function-call history produced by
+// another model that could not include a thought signature.
+const SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
+
 export type OpenAICompatibleConfig = {
   baseURL: string;
   apiKey: string;
@@ -263,6 +267,19 @@ function stripThoughtTags(text: string): string {
   return text.replaceAll("<thought>", "").replaceAll("</thought>", "");
 }
 
+function hasThoughtSignature(providerData: unknown): boolean {
+  if (typeof providerData !== "object" || providerData === null) return false;
+
+  const record = providerData as {
+    google?: { thought_signature?: unknown };
+    thought_signature?: unknown;
+  };
+  const signature =
+    record.google?.thought_signature ?? record.thought_signature;
+
+  return typeof signature === "string" && signature.length > 0;
+}
+
 function translateUsage(raw: CompatUsage | null | undefined): Usage | undefined {
   if (!raw) return undefined;
 
@@ -300,17 +317,34 @@ export function translateMessages(
         };
 
         if (message.content.toolCalls.length > 0) {
-          turn.tool_calls = message.content.toolCalls.map((call) => ({
-            id: call.id,
-            type: "function" as const,
-            function: {
-              name: call.name,
-              arguments: JSON.stringify(call.arguments),
-            },
-            ...(echoToolExtra && call.providerData !== undefined
-              ? { extra_content: call.providerData }
-              : {}),
-          }));
+          turn.tool_calls = message.content.toolCalls.map((call, index) => {
+            let extraContent = call.providerData;
+
+            // Gemini validates the first function call in each step. A turn
+            // produced by a fallback provider has no signature, so replay the
+            // placeholder Gemini documents for cross-model history.
+            if (
+              echoToolExtra &&
+              index === 0 &&
+              !hasThoughtSignature(extraContent)
+            ) {
+              extraContent = {
+                google: { thought_signature: SKIP_THOUGHT_SIGNATURE }
+              };
+            }
+
+            return {
+              id: call.id,
+              type: "function" as const,
+              function: {
+                name: call.name,
+                arguments: JSON.stringify(call.arguments)
+              },
+              ...(echoToolExtra && extraContent !== undefined
+                ? { extra_content: extraContent }
+                : {})
+            };
+          });
         }
 
         if (echoReasoning && message.content.reasoning) {
