@@ -14,6 +14,24 @@ type ViteModule = {
   createServer: (options: Record<string, unknown>) => Promise<ViteServer>
 }
 
+type ViteRequest = {
+  url?: string
+}
+
+type ViteResponse = {
+  statusCode: number
+  setHeader: (name: string, value: string) => void
+  end: (body: string) => void
+}
+
+type ViteServerLike = {
+  middlewares: {
+    use: (
+      handler: (req: ViteRequest, res: ViteResponse, next: () => void) => void
+    ) => void
+  }
+}
+
 const modules = new Map<string, Promise<ViteModule>>()
 
 export type VitePreviewInput = {
@@ -48,7 +66,8 @@ export async function startVitePreview(
       // The linked node_modules folder lives outside the workspace root, so
       // Vite needs both paths to serve React and the Vite client.
       fs: { allow: [input.workspaceDir, input.templateDir] }
-    }
+    },
+    plugins: [viteClientStubPlugin(input.base)]
   })
 
   try {
@@ -65,6 +84,89 @@ export async function startVitePreview(
     await server.close().catch(() => {})
     throw error
   }
+}
+
+function viteClientStubPlugin(base: string) {
+  const clientPath = `${base}@vite/client`
+
+  return {
+    name: "proclus:vite-client-stub",
+    configureServer(server: ViteServerLike) {
+      server.middlewares.use((req, res, next) => {
+        if (req.url?.split("?")[0] !== clientPath) return next()
+
+        res.statusCode = 200
+        res.setHeader("content-type", "text/javascript")
+        res.end(VITE_CLIENT_STUB)
+      })
+    },
+    transformIndexHtml: {
+      order: "post" as const,
+      handler(html: string) {
+        return stripViteClientScript(html)
+      }
+    }
+  }
+}
+
+const VITE_CLIENT_STUB = `const sheets = new Map();
+let lastInserted;
+export function updateStyle(id, content) {
+  let style = sheets.get(id);
+  if (!style) {
+    style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("data-vite-dev-id", id);
+    style.textContent = content;
+    if (lastInserted) lastInserted.insertAdjacentElement("afterend", style);
+    else document.head.appendChild(style);
+    lastInserted = style;
+    sheets.set(id, style);
+    return;
+  }
+  if (style.textContent !== content) style.textContent = content;
+}
+export function removeStyle(id) {
+  const style = sheets.get(id);
+  if (!style) return;
+  style.remove();
+  sheets.delete(id);
+}
+export function createHotContext() {
+  return {
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+    data: {}
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== "." && url[0] !== "/") return url;
+  const pathname = url.replace(/[?#].*$/, "");
+  const queryIndex = url.indexOf("?");
+  const hashIndex = url.indexOf("#");
+  const search = queryIndex >= 0
+    ? url.slice(queryIndex + 1, hashIndex >= 0 ? hashIndex : undefined)
+    : "";
+  const hash = hashIndex >= 0 ? url.slice(hashIndex) : "";
+  return pathname + "?" + queryToInject + (search ? "&" + search : "") + hash;
+}
+`
+
+// Vite always injects its dev client in serve mode. The real client falls back
+// to a 127.0.0.1 websocket and triggers browser local-network permission
+// prompts, so preview serves this no-network stub with style support instead.
+export function stripViteClientScript(html: string): string {
+  return html.replace(
+    /<script\b[^>]*\bsrc=["'][^"']*\/@vite\/client["'][^>]*>\s*<\/script>\s*/g,
+    ""
+  )
 }
 
 function loadVite(templateDir: string): Promise<ViteModule> {

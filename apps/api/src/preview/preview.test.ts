@@ -9,6 +9,35 @@ import {
   type PreviewFactory,
   type PreviewInput
 } from "./preview"
+import { stripViteClientScript } from "./vite"
+
+describe("vite preview html", () => {
+  test("removes the injected vite client script", () => {
+    const html = [
+      "<!doctype html>",
+      "<html>",
+      "  <head>",
+      '    <script type="module" src="/projects/p1/preview/@vite/client"></script>',
+      '    <script type="module" src="/projects/p1/preview/src/main.tsx"></script>',
+      "  </head>",
+      "</html>"
+    ].join("\n")
+
+    const cleaned = stripViteClientScript(html)
+
+    expect(cleaned).not.toContain("@vite/client")
+    expect(cleaned).toContain(
+      '<script type="module" src="/projects/p1/preview/src/main.tsx"></script>'
+    )
+  })
+
+  test("keeps unrelated scripts", () => {
+    const html =
+      '<script type="module" src="/projects/p1/preview/src/client.ts"></script>'
+
+    expect(stripViteClientScript(html)).toBe(html)
+  })
+})
 
 const roots: string[] = []
 
