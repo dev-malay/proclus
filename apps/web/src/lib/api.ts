@@ -73,6 +73,42 @@ export async function listSnapshots(projectId: string): Promise<Snapshot[]> {
 
 }
 
+export type SnapshotRestoreResult = {
+  snapshot: Snapshot
+  safetySnapshot: Snapshot
+}
+
+// Restore one snapshot, saving the current files as a safety snapshot first.
+export async function restoreSnapshot(
+  projectId: string,
+  snapshotId: string
+): Promise<SnapshotRestoreResult> {
+  let res: Response
+
+  try {
+    res = await postJSON(
+      `/projects/${projectId}/snapshots/${snapshotId}/restore`,
+      {}
+    )
+  } catch {
+    throw new Error('Could not reach the server. Check your connection and try again.')
+  }
+
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null
+    throw new Error(restoreFailure(res.status, body?.error))
+  }
+
+  return (await res.json()) as SnapshotRestoreResult
+}
+
+function restoreFailure(status: number, code?: string) {
+  if (status === 401) return 'Your session ended. Sign in again to restore a snapshot.'
+  if (status === 404 && code === 'snapshot_not_found') return 'That snapshot is no longer available.'
+  if (status === 404) return 'This project is no longer available.'
+  return 'Could not restore this snapshot. Try again.'
+}
+
 export type CodeFile = { path: string; size: number }
 
 export type CodeFileContent = { path: string; size: number; content: string }

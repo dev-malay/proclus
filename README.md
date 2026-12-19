@@ -113,8 +113,8 @@ flowchart LR
 
 ### Snapshots + Restore
 - **When Snapshots Save**: A snapshot is created after a build validates, with a manifest of file paths, sizes, and SHA-256 hashes. Failed and stopped builds that changed workspace files also save a partial snapshot labeled `Incomplete build: <prompt>` or `Stopped build: <prompt>`, and a snapshot failure never hides the build error.
-- **History**: `GET /projects/:id/snapshots` returns newest first, and the History tab refreshes when a build finishes or fails.
-- **Restore**: Restoring a snapshot first saves the current files in a safety snapshot.
+- **History**: `GET /projects/:id/snapshots` returns newest first, and the History tab refreshes when a build finishes or fails. Clicking an entry restores that snapshot's files.
+- **Restore**: Restoring a snapshot, by clicking it in History or calling `POST /projects/:id/snapshots/:snapshotId/restore`, first saves the current files in a safety snapshot, stops the preview, and marks the restored snapshot.
 - **Retention**: 20 snapshots per project by default, older snapshots are removed.
 - **Persistent Storage**: `SNAPSHOT_STORAGE=postgres` keeps snapshot files in Postgres, and a missing workspace is hydrated from the latest snapshot after an ephemeral restart.
 
@@ -453,6 +453,8 @@ curl -X POST http://localhost:4000/projects/$PROJECT_ID/snapshots/$SNAPSHOT_ID/r
 }
 ```
 
+The History tab calls this route when you click a snapshot. Restoring saves a `Before restore: ...` safety snapshot first, so the previous state can be restored too.
+
 ### `GET /projects/:id/code`
 
 ```bash
@@ -531,6 +533,7 @@ prompt → create build → load compact context → model turn
 - **Repair**: 6 steps, fresh context with only the errors, the file tree, and the failing files.
 - **Recovery**: A build whose files validate is completed with a local summary if the provider fails after a mutation. Database or local errors still fail the build.
 - **Snapshots**: Successful builds create a snapshot. Failed and stopped builds that changed workspace files also save a partial snapshot with an `Incomplete build:` or `Stopped build:` label; a snapshot failure never hides the build error. History shows the label, file count, size, and restore time.
+- **Restore**: Clicking a snapshot in History restores its files, saves the previous state as a safety snapshot, refreshes the Code tab, and restarts the preview.
 - **Code access**: The Code tab lists and reads the current workspace files, and its download action serves a zip of the source. Both hydrate a missing workspace from the latest snapshot first.
 - **Persistence**: Snapshots stay on local disk by default and move to Postgres with `SNAPSHOT_STORAGE=postgres`. Missing workspaces hydrate from the latest snapshot after a restart.
 - **Live stream**: Events stay in memory for `LIVE_BUILD_TTL_MS`, so a reload can resume with `after` or `Last-Event-ID`.

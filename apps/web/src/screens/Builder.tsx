@@ -28,6 +28,7 @@ import {
   listSnapshots,
   postJSON,
   readCodeFile,
+  restoreSnapshot,
   type CodeFile,
   type CodeFileContent,
   type Project,
@@ -80,6 +81,8 @@ export function Builder({
   const [snapshots, setSnapshots] = useState<Snapshot[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState<string | null>(null)
+  const [restoringSnapshotId, setRestoringSnapshotId] = useState<string | null>(null)
+  const [restoreError, setRestoreError] = useState<string | null>(null)
   const [codeFiles, setCodeFiles] = useState<CodeFile[]>([])
   const [codeLoading, setCodeLoading] = useState(false)
   const [codeError, setCodeError] = useState<string | null>(null)
@@ -95,6 +98,7 @@ export function Builder({
   const codeListRequestRef = useRef(0)
   const codeFileRequestRef = useRef(0)
   const selectedCodeRef = useRef<string | null>(null)
+  const restoringSnapshotRef = useRef(false)
   const skipRef = useRef<{ textLength: number; toolIds: Set<string> } | null>(null)
   const sendingRef = useRef(false)
   const startedRef = useRef(false)
@@ -260,6 +264,33 @@ export function Builder({
       void loadCodeFile(path)
     },
     [loadCodeFile]
+  )
+
+  // Restore a snapshot, then refresh history, code, and the preview.
+  const restoreProjectSnapshot = useCallback(
+    async (snapshotId: string) => {
+      if (workingRef.current || restoringSnapshotRef.current) return
+
+      restoringSnapshotRef.current = true
+      setRestoringSnapshotId(snapshotId)
+      setRestoreError(null)
+
+      try {
+        await restoreSnapshot(project.id, snapshotId)
+        setPreview({ status: 'starting', url: null })
+        await Promise.all([loadSnapshots(), loadCodeFiles(), loadPreview()])
+      } catch (error) {
+        setRestoreError(
+          error instanceof Error
+            ? error.message
+            : 'Could not restore this snapshot. Try again.'
+        )
+      } finally {
+        restoringSnapshotRef.current = false
+        setRestoringSnapshotId(null)
+      }
+    },
+    [loadCodeFiles, loadPreview, loadSnapshots, project.id]
   )
 
   const onStreamEvent = useCallback(
@@ -455,6 +486,9 @@ export function Builder({
       setSnapshots([])
       setHistoryLoading(false)
       setHistoryError(null)
+      setRestoringSnapshotId(null)
+      setRestoreError(null)
+      restoringSnapshotRef.current = false
       setCodeFiles([])
       setCodeLoading(false)
       setCodeError(null)
@@ -555,7 +589,14 @@ export function Builder({
 
   async function send() {
     const text = draft.trim()
-    if (!text || workingRef.current || sendingRef.current) return
+    if (
+      !text ||
+      workingRef.current ||
+      sendingRef.current ||
+      restoringSnapshotRef.current
+    ) {
+      return
+    }
 
     setDraft('')
     const started = await startBuild(text)
@@ -718,14 +759,16 @@ export function Builder({
             />
             <div className="mt-1 flex items-center justify-between gap-3">
               <span className="text-[11px] text-muted-foreground">
-                {working
-                  ? 'Wait for this build to finish'
-                  : 'Enter to send, Shift+Enter for a new line'}
+                {restoringSnapshotId
+                  ? 'Restoring snapshot'
+                  : working
+                    ? 'Wait for this build to finish'
+                    : 'Enter to send, Shift+Enter for a new line'}
               </span>
               <button
                 type="button"
                 onClick={() => void send()}
-                disabled={!draft.trim() || working}
+                disabled={!draft.trim() || working || restoringSnapshotId !== null}
                 aria-label="Send message"
                 className="grid size-8 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
               >
@@ -940,6 +983,10 @@ export function Builder({
               snapshots={snapshots}
               loading={historyLoading}
               error={historyError}
+              restoringId={restoringSnapshotId}
+              restoreError={restoreError}
+              restoreDisabled={working}
+              onRestore={(snapshotId) => void restoreProjectSnapshot(snapshotId)}
               onRetry={() => void loadSnapshots()}
             />
           )}
@@ -1284,11 +1331,19 @@ function SnapshotHistory({
   snapshots,
   loading,
   error,
+  restoringId,
+  restoreError,
+  restoreDisabled,
+  onRestore,
   onRetry
 }: {
   snapshots: Snapshot[]
   loading: boolean
   error: string | null
+  restoringId: string | null
+  restoreError: string | null
+  restoreDisabled: boolean
+  onRestore: (snapshotId: string) => void
   onRetry: () => void
 }) {
   if (loading && snapshots.length === 0) {
@@ -1349,29 +1404,56 @@ function SnapshotHistory({
 
   return (
     <div className="flex-1 overflow-y-auto bg-background p-3">
+      <p className="mb-2 text-[11px] text-muted-foreground">
+        {restoringId
+          ? 'Restoring snapshot files...'
+          : restoreDisabled
+            ? 'Wait for the current build to finish before restoring a snapshot.'
+            : 'Click a snapshot to restore its code.'}
+      </p>
+      {restoreError ? (
+        <div className="mb-2 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive">
+          <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+          <span>{restoreError}</span>
+        </div>
+      ) : null}
       <ol className="space-y-1.5">
         {snapshots.map((snapshot) => (
-          <li
-            key={snapshot.id}
-            className="rounded-md border border-border bg-card px-3 py-2.5"
-          >
-            <div className="flex items-center gap-2">
-              <p className="min-w-0 flex-1 truncate text-sm text-foreground">
-                {snapshot.label}
+          <li key={snapshot.id}>
+            <button
+              type="button"
+              onClick={() => onRestore(snapshot.id)}
+              disabled={restoreDisabled || restoringId !== null}
+              title={
+                restoreDisabled
+                  ? 'Wait for the current build to finish'
+                  : 'Restore this snapshot'
+              }
+              className="w-full rounded-md border border-border bg-card px-3 py-2.5 text-left transition-colors hover:border-foreground/25 hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <div className="flex items-center gap-2">
+                <p className="min-w-0 flex-1 truncate text-sm text-foreground">
+                  {snapshot.label}
+                </p>
+                {restoringId === snapshot.id ? (
+                  <LoaderCircle className="size-3.5 shrink-0 animate-spin text-brand" />
+                ) : (
+                  <RotateCw className="size-3.5 shrink-0 text-muted-foreground" />
+                )}
+                {snapshot.restoredAt ? (
+                  <span className="shrink-0 rounded-full border border-brand/30 bg-brand/10 px-1.5 py-0.5 font-mono text-[10px] tracking-[0.08em] text-brand uppercase">
+                    Restored
+                  </span>
+                ) : null}
+              </div>
+              <p className="mt-1 font-mono text-[11px] text-muted-foreground">
+                {formatSnapshotTime(snapshot.createdAt)}
+                <span className="px-1 text-muted-foreground/40">/</span>
+                {snapshot.fileCount} {snapshot.fileCount === 1 ? 'file' : 'files'}
+                <span className="px-1 text-muted-foreground/40">/</span>
+                {formatBytes(snapshot.sizeBytes)}
               </p>
-              {snapshot.restoredAt ? (
-                <span className="shrink-0 rounded-full border border-brand/30 bg-brand/10 px-1.5 py-0.5 font-mono text-[10px] tracking-[0.08em] text-brand uppercase">
-                  Restored
-                </span>
-              ) : null}
-            </div>
-            <p className="mt-1 font-mono text-[11px] text-muted-foreground">
-              {formatSnapshotTime(snapshot.createdAt)}
-              <span className="px-1 text-muted-foreground/40">/</span>
-              {snapshot.fileCount} {snapshot.fileCount === 1 ? 'file' : 'files'}
-              <span className="px-1 text-muted-foreground/40">/</span>
-              {formatBytes(snapshot.sizeBytes)}
-            </p>
+            </button>
           </li>
         ))}
       </ol>
