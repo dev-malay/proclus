@@ -8,51 +8,51 @@
 :root {
   color-scheme: dark;
 
-  --background: #14120b;
-  --foreground: #edecec;
+  --background: #000000;
+  --foreground: #f5f7fb;
 
-  --card: #1b1913;
-  --card-foreground: #edecec;
-  --popover: #1b1913;
-  --popover-foreground: #edecec;
+  --card: #080808;
+  --card-foreground: #f5f7fb;
+  --popover: #080808;
+  --popover-foreground: #f5f7fb;
 
-  --primary: #edecec;
-  --primary-foreground: #14120b;
+  --primary: #ffffff;
+  --primary-foreground: #050505;
 
-  --secondary: #1b1913;
-  --secondary-foreground: #edecec;
+  --secondary: #0c0c0c;
+  --secondary-foreground: #f5f7fb;
 
-  --muted: #1b1913;
-  --muted-foreground: color-mix(in oklab, #edecec 60%, transparent);
+  --muted: #0c0c0c;
+  --muted-foreground: color-mix(in oklab, #f5f7fb 54%, transparent);
 
-  --accent: #201e18;
-  --accent-foreground: #edecec;
+  --accent: rgb(255 255 255 / 0.06);
+  --accent-foreground: #ffffff;
 
-  --brand: #f54e00;
-  --brand-foreground: #14120b;
-  --brand-soft: color-mix(in srgb, #f54e00 10%, transparent);
+  --brand: #d7e5ff;
+  --brand-foreground: #050505;
+  --brand-soft: color-mix(in srgb, #d7e5ff 10%, transparent);
 
-  --destructive: #cf2d56;
-  --destructive-foreground: #edecec;
+  --destructive: #ff5c7a;
+  --destructive-foreground: #050505;
 
-  --success: #1f8a65;
-  --success-foreground: #edecec;
+  --success: #3ddc97;
+  --success-foreground: #050505;
 
-  --field: #14120e;
-  --border: color-mix(in oklab, #edecec 10%, transparent);
-  --input: color-mix(in oklab, #edecec 20%, transparent);
-  --ring: #edecec;
+  --field: #050505;
+  --border: color-mix(in oklab, #f5f7fb 10%, transparent);
+  --input: color-mix(in oklab, #f5f7fb 16%, transparent);
+  --ring: #d7e5ff;
 
   --radius: 0.28125rem;
 
-  --sidebar: #14120b;
-  --sidebar-foreground: #edecec;
-  --sidebar-primary: #edecec;
-  --sidebar-primary-foreground: #14120b;
-  --sidebar-accent: #1b1913;
-  --sidebar-accent-foreground: #edecec;
-  --sidebar-border: color-mix(in oklab, #edecec 10%, transparent);
-  --sidebar-ring: #edecec;
+  --sidebar: #050505;
+  --sidebar-foreground: #f5f7fb;
+  --sidebar-primary: #ffffff;
+  --sidebar-primary-foreground: #050505;
+  --sidebar-accent: rgb(255 255 255 / 0.06);
+  --sidebar-accent-foreground: #f5f7fb;
+  --sidebar-border: color-mix(in oklab, #f5f7fb 10%, transparent);
+  --sidebar-ring: #d7e5ff;
 }
 
 @theme inline {
@@ -114,7 +114,7 @@
 
   html {
     background-color: var(--background);
-    scrollbar-color: rgb(237 236 236 / 0.2) transparent;
+    scrollbar-color: rgb(245 247 251 / 0.2) transparent;
   }
 
   body {

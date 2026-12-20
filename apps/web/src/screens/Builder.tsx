@@ -657,17 +657,17 @@ export function Builder({
         : 'bg-destructive'
 
   return (
-    <div className="grid h-dvh grid-rows-[minmax(0,1fr)_minmax(0,1fr)] bg-background text-foreground md:grid-cols-[420px_minmax(0,1fr)] md:grid-rows-1">
-      <aside className="flex min-h-0 flex-col border-b border-border md:border-r md:border-b-0">
+    <div className="grid h-dvh grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)_minmax(0,1fr)] overflow-hidden bg-background text-foreground md:grid-cols-[420px_minmax(0,1fr)] md:grid-rows-1">
+      <aside className="flex min-h-0 min-w-0 flex-col border-b border-border md:border-r md:border-b-0">
         <header className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3">
           <button
             onClick={onBack}
             aria-label="Back to projects"
-            className="grid size-8 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <ArrowLeft className="size-4" />
           </button>
-          <span className="truncate text-sm font-medium">{project.name}</span>
+          <span className="min-w-0 flex-1 truncate text-sm font-medium">{project.name}</span>
           <span className="ml-auto flex shrink-0 items-center gap-1.5 font-mono text-[10px] tracking-[0.12em] text-muted-foreground uppercase">
             <span className={`size-1.5 rounded-full ${stateDot}`} />
             {stateLabel}
@@ -708,7 +708,7 @@ export function Builder({
               {feed.map((item, index) => (
                 <div key={item.key} className="space-y-4">
                   <div className="flex justify-end">
-                    <div className="max-w-[85%] rounded-[10px] bg-card px-4 py-3 text-sm leading-relaxed break-words whitespace-pre-wrap">
+                    <div className="max-w-[85%] rounded-xl border border-border bg-card px-4 py-3 text-sm leading-relaxed break-words whitespace-pre-wrap">
                       {item.prompt}
                     </div>
                   </div>
@@ -737,7 +737,7 @@ export function Builder({
             </div>
           ) : null}
 
-          <div className="rounded-[10px] border border-input bg-card px-3 pt-2.5 pb-2 transition-colors focus-within:border-foreground/30">
+          <div className="rounded-2xl border border-input bg-field px-3 pt-2.5 pb-2 transition-[border-color,box-shadow] focus-within:border-foreground/30 focus-within:shadow-[0_0_32px_-14px_rgb(198_218_255/0.55)]">
             <textarea
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
@@ -770,7 +770,7 @@ export function Builder({
                 onClick={() => void send()}
                 disabled={!draft.trim() || working || restoringSnapshotId !== null}
                 aria-label="Send message"
-                className="grid size-8 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+                className="grid size-8 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
               >
                 <ArrowUp className="size-4" />
               </button>
@@ -779,15 +779,15 @@ export function Builder({
         </div>
       </aside>
 
-      <main className="min-h-0 p-3 md:p-5">
-        <div className="flex h-full flex-col overflow-hidden rounded-[10px] border border-border bg-card shadow-[0_24px_48px_-24px_rgb(0_0_0/0.8)]">
+      <main className="min-h-0 min-w-0 p-3 md:p-5">
+        <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-[0_0_60px_-24px_rgb(198_218_255/0.28)]">
           <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-2">
-            <div className="flex items-center gap-1">
+            <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
               <button
                 type="button"
                 onClick={() => setPane('preview')}
                 aria-pressed={pane === 'preview'}
-                className={`flex h-8 items-center gap-2 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`flex h-8 shrink-0 items-center gap-2 rounded-md px-2 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
                   pane === 'preview'
                     ? 'bg-accent text-foreground'
                     : 'text-muted-foreground hover:bg-accent hover:text-foreground'
@@ -801,7 +801,7 @@ export function Builder({
                 type="button"
                 onClick={openCode}
                 aria-pressed={pane === 'code'}
-                className={`flex h-8 items-center gap-2 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`flex h-8 shrink-0 items-center gap-2 rounded-md px-2 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
                   pane === 'code'
                     ? 'bg-accent text-foreground'
                     : 'text-muted-foreground hover:bg-accent hover:text-foreground'
@@ -819,7 +819,7 @@ export function Builder({
                 type="button"
                 onClick={openHistory}
                 aria-pressed={pane === 'history'}
-                className={`flex h-8 items-center gap-2 rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`flex h-8 shrink-0 items-center gap-2 rounded-md px-2 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
                   pane === 'history'
                     ? 'bg-accent text-foreground'
                     : 'text-muted-foreground hover:bg-accent hover:text-foreground'
@@ -834,7 +834,7 @@ export function Builder({
                 ) : null}
               </button>
             </div>
-            <div className="flex items-center gap-1 text-muted-foreground">
+            <div className="flex shrink-0 items-center gap-1 text-muted-foreground">
               {pane === 'preview' ? (
                 <>
                   <button
@@ -929,7 +929,7 @@ export function Builder({
                     className="absolute inset-0"
                     style={{
                       backgroundImage:
-                        'radial-gradient(circle, rgb(237 236 236 / 0.08) 1px, transparent 1px)',
+                        'radial-gradient(circle, rgb(215 229 255 / 0.1) 1px, transparent 1px)',
                       backgroundSize: '18px 18px'
                     }}
                   />
